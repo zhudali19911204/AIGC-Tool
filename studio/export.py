@@ -113,63 +113,72 @@ def pin_preview_assets(store, project):
     return scratch
 
 
-def render(store, project, jid, mode, captions, narration, scratch=None):
-    dest = store.root / "exports" / jid
+def compose(project, dest, path_for, report, captions, narration, scratch=None):
     dest.mkdir(parents=True, exist_ok=True)
     exe = ffmpeg()
     size = dimensions(project["ratio"], project["quality"])
     w, h = size
     total = sum(s["duration"] for s in project["shots"])
     base = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-    try:
-        with (scratch or tempfile.TemporaryDirectory(dir=dest)) as workdir:
-            tmp = Path(workdir)
-            parts = []
-            for i, shot in enumerate(project["shots"]):
-                store.set_job(jid, "running", f"正在导出镜头 {i+1} / {len(project['shots'])}")
-                take = active_take(shot)
-                ref = preview_image(project, shot)
-                args = list(base)
-                if take:
-                    src = store.asset(take["file"])
-                    probe = command([exe, "-hide_banner", "-i", str(src)], check=False)
-                    audio = "Audio:" in probe.stderr
-                    args += ["-i", str(src)]
-                else:
-                    src = store.asset(ref) if ref else tmp / "slate.png"
-                    if ref and (tmp / src.name).is_file():
-                        src = tmp / src.name
-                    elif not ref:
-                        overlay_text(src, size, shot["title"], slate=True)
-                    args += ["-loop", "1", "-framerate", "24", "-i", str(src)]
-                    audio = False
-                if not audio:
-                    args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-                vf = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                      f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,"
-                      f"tpad=stop_mode=clone:stop_duration={shot['duration']}")
-                if captions and shot["line"]:
-                    overlay_text(tmp / "line.png", size, shot["line"])
-                    args += ["-i", str(tmp / "line.png")]
-                    vf += f"[bg];[bg][{1 if audio else 2}:v]overlay=0:0"
-                args += ["-filter_complex_threads", "1", "-filter_complex", vf+"[v]", "-map", "[v]",
-                         "-map", "0:a:0" if audio else "1:a:0", "-af", "apad", "-t", str(shot["duration"]),
-                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast",
-                         "-crf", "20", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k"]
-                name = f"shot{i:04}.mp4"
-                command(args + [str(tmp / name)])
-                parts.append("file '" + name + "'")
-            (tmp / "list.txt").write_text("\n".join(parts), encoding="ascii")
-            args = base + ["-f", "concat", "-safe", "1", "-i", "list.txt"]
-            if narration:
-                args += ["-i", str(store.asset(narration)), "-filter_complex",
-                         "[0:a]volume=0.4[a];[a][1:a]amix=inputs=2:duration=first:normalize=0[m]",
-                         "-map", "0:v:0", "-map", "[m]", "-c:v", "copy", "-c:a", "aac"]
+    with (scratch or tempfile.TemporaryDirectory(dir=dest)) as workdir:
+        tmp = Path(workdir)
+        parts = []
+        for i, shot in enumerate(project["shots"]):
+            report(f"正在导出镜头 {i+1} / {len(project['shots'])}")
+            take = active_take(shot)
+            ref = preview_image(project, shot)
+            args = list(base)
+            if take:
+                src = path_for(take["file"])
+                probe = command([exe, "-hide_banner", "-i", str(src)], check=False)
+                audio = "Audio:" in probe.stderr
+                args += ["-i", str(src)]
             else:
-                args += ["-c", "copy"]
-            command(args + ["-t", str(total), "-movflags", "+faststart", "finish.mp4"], cwd=tmp)
-            (tmp / "finish.mp4").replace(dest / "film.mp4")
-        (dest / "subtitles.srt").write_text(srt(project["shots"]), encoding="utf-8-sig")
+                src = path_for(ref) if ref else tmp / "slate.png"
+                if ref and (tmp / src.name).is_file():
+                    src = tmp / src.name
+                elif not ref:
+                    overlay_text(src, size, shot["title"], slate=True)
+                args += ["-loop", "1", "-framerate", "24", "-i", str(src)]
+                audio = False
+            if not audio:
+                args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            vf = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,"
+                  f"tpad=stop_mode=clone:stop_duration={shot['duration']}")
+            if captions and shot["line"]:
+                overlay_text(tmp / "line.png", size, shot["line"])
+                args += ["-i", str(tmp / "line.png")]
+                vf += f"[bg];[bg][{1 if audio else 2}:v]overlay=0:0"
+            args += ["-filter_complex_threads", "1", "-filter_complex", vf+"[v]", "-map", "[v]",
+                     "-map", "0:a:0" if audio else "1:a:0", "-af", "apad", "-t", str(shot["duration"]),
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast",
+                     "-crf", "20", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k"]
+            name = f"shot{i:04}.mp4"
+            command(args + [str(tmp / name)])
+            parts.append("file '" + name + "'")
+        report("正在拼接成片")
+        (tmp / "list.txt").write_text("\n".join(parts), encoding="ascii")
+        args = base + ["-f", "concat", "-safe", "1", "-i", "list.txt"]
+        if narration:
+            args += ["-i", str(path_for(narration)), "-filter_complex",
+                     "[0:a]volume=0.4[a];[a][1:a]amix=inputs=2:duration=first:normalize=0[m]",
+                     "-map", "0:v:0", "-map", "[m]", "-c:v", "copy", "-c:a", "aac"]
+        else:
+            args += ["-c", "copy"]
+        command(args + ["-t", str(total), "-movflags", "+faststart", "finish.mp4"], cwd=tmp)
+        report("正在保存成片和字幕")
+        (tmp / "finish.mp4").replace(dest / "film.mp4")
+    (dest / "subtitles.srt").write_text(srt(project["shots"]), encoding="utf-8-sig")
+
+
+def render(store, project, jid, mode, captions, narration, scratch=None):
+    def report(message):
+        if not store.set_job(jid, "running", message):
+            raise InterruptedError("导出任务已删除。")
+
+    try:
+        compose(project, store.root / "exports" / jid, store.asset, report, captions, narration, scratch)
         store.set_job(jid, "done", "分镜预演已导出" if mode == "preview" else "成片已导出")
     except Exception as exc:
         error = (getattr(exc, "stderr", "") or str(exc)).strip()[-500:]

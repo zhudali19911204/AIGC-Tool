@@ -62,7 +62,8 @@ def prompt_attachments(folder, can_send_images):
         raise Problem("任务的参考图清单不完整，请从当前镜头重新生成。", 409)
     if names and not can_send_images:
         raise Problem("当前 Qwen Code 未提供图片输入能力，请更新 Qwen Code 后继续本任务。", 422)
-    context = {k: data[k] for k in ("name", "brief", "style", "ratio", "quality", "shot", "referenceLabels")}
+    fields = ("assets", "segments", "target") if data.get("kind") == "quick" else ("shot",)
+    context = {k: data[k] for k in ("name", "brief", "style", "ratio", "quality", "referenceLabels", *fields)}
     parts = [{"type": "resource", "resource": {"uri": manifest.as_uri(), "mimeType": "text/plain",
               "text": json.dumps(context, ensure_ascii=False)}}]
     for i, (name, label) in enumerate(zip(names, labels), 1):

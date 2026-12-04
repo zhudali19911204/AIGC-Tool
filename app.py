@@ -23,11 +23,15 @@ if __name__ == "__main__" and "--image-worker" in sys.argv:
     from studio.image_tool import main
     raise SystemExit(main())
 
+if __name__ == "__main__" and "--quick-worker" in sys.argv:
+    from studio.quickfilm import main
+    raise SystemExit(main(Path.cwd(), sys.argv[-1]))
+
 from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import export
+from studio import export, quickfilm
 from studio.assets import add_asset, asset_fields, assign_assets, save_reference
 from studio.agent import Agent
 from studio.store import (Problem, Store, edit_project, edit_shot, new_project, new_shot,
@@ -153,6 +157,11 @@ def create_app(data_dir):
                 WHERE a.value=? LIMIT 1""", (aid,)).fetchone()
             if used:
                 raise Problem(f"「{used[0]}」的镜头「{used[1]}」仍在使用这张图。可以归档，或解除镜头引用后删除。", 409)
+            pending = con.execute("""SELECT 1 FROM projects p JOIN jobs j ON j.id=json_extract(p.body,'$.quickJob'),
+                                     json_each(p.body,'$.quickAssets') a WHERE a.value=?
+                                     AND j.status NOT IN ('closed','done') LIMIT 1""", (aid,)).fetchone()
+            if pending:
+                raise Problem("进行中的快速出片任务正在使用这张素材，可以先归档。", 409)
             con.execute("DELETE FROM image_assets WHERE id=?", (aid,))
             try:
                 store.asset(asset["file"]).unlink(missing_ok=True)
@@ -164,6 +173,10 @@ def create_app(data_dir):
     def projects():
         return jsonify(store.list_projects())
 
+    @app.post("/api/quick-films")
+    def quick_film():
+        return jsonify(agent.start_quick(body())), 201
+
     @app.post("/api/projects")
     def create_project():
         with store.db(write=True) as con:
@@ -172,6 +185,17 @@ def create_app(data_dir):
     @app.get("/api/projects/<pid>")
     def read_project(pid):
         return jsonify(store.read(pid))
+
+    @app.delete("/api/projects")
+    def delete_projects():
+        agent.delete_projects(body().get("projects"))
+        return jsonify(store.list_projects())
+
+    @app.delete("/api/projects/<pid>")
+    def delete_project(pid):
+        data = body() if request.is_json else {}
+        agent.delete_projects([{"id": pid, "revision": data.get("revision")}])
+        return jsonify(store.list_projects())
 
     @app.patch("/api/projects/<pid>")
     def change_project(pid):
@@ -272,9 +296,15 @@ def create_app(data_dir):
 
     @app.get("/api/projects/<pid>/jobs")
     def jobs(pid):
+        agent.reap_deleted_sessions()
         for j in reversed(store.jobs(pid)):
             agent.sync(j)
         return jsonify(store.jobs(pid))
+
+    @app.delete("/api/jobs/<jid>")
+    def delete_job(jid):
+        agent.delete_job(jid)
+        return jsonify(ok=True)
 
     @app.post("/api/jobs/<jid>/resume")
     def resume(jid):
@@ -282,6 +312,21 @@ def create_app(data_dir):
         if job["kind"] == "export" or job["status"] in ("ready", "done", "closed"):
             raise Problem("这个任务不能继续。")
         agent.launch(jid)
+        return jsonify(ok=True)
+
+    @app.post("/api/jobs/<jid>/retry-part")
+    def retry_part(jid):
+        number = body().get("part")
+        with agent.lock:
+            job = store.job(jid)
+            if job["kind"] != "quick" or job["status"] != "error" or type(number) is not int or not 1 <= number <= 20:
+                raise Problem("当前没有可单独重生成的视频段。", 409)
+            try:
+                quickfilm.reset_failed_part(store.root / "runs" / jid, number)
+            except BlockingIOError as exc:
+                raise Problem("原任务还在结束，请稍后再试。", 409) from exc
+            store.set_job(jid, "paused", f"准备重生成第 {number} 段")
+            agent.launch(jid, prompt="/studio-task")
         return jsonify(ok=True)
 
     @app.get("/api/jobs/<jid>/chat")
@@ -348,17 +393,15 @@ def create_app(data_dir):
 
     @app.get("/api/exports/<jid>/<filename>")
     def output(jid, filename):
-        job = store.job(jid)
-        if job["kind"] != "export" or job["status"] != "done" or filename not in ("film.mp4", "subtitles.srt"):
+        if filename not in ("film.mp4", "subtitles.srt"):
             raise Problem("该导出文件尚未就绪。", 404)
-        return send_file(store.root / "exports" / jid / filename, as_attachment=True,
-                         download_name=store.read(job["project"])["name"] + Path(filename).suffix)
+        project = store.export_project(jid)
+        return send_file(store.root / "exports" / jid / filename, as_attachment=request.args.get("preview") != "1",
+                         download_name=project["name"] + Path(filename).suffix)
 
     @app.post("/api/exports/<jid>/reveal")
     def reveal(jid):
-        job = store.job(jid)
-        if job["kind"] != "export" or job["status"] != "done":
-            raise Problem("导出文件尚未就绪。")
+        store.export_project(jid)
         path = store.root / "exports" / jid
         if os.name == "nt":
             os.startfile(path)

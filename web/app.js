@@ -1,6 +1,7 @@
 import {icon,paintIcons} from "./icons.js";
 import {createChat} from "./chat.js";
 import {createLibrary} from "./assets.js";
+import {createQuickFilm} from "./quick.js";
 
 const $=(s)=>document.querySelector(s);
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -10,7 +11,9 @@ const pad=n=>String(n).padStart(2,"0");
 const tc=n=>pad(Math.floor(n/60))+":"+pad(Math.floor(n)%60);
 const session=$('meta[name="studio-session"]').content;
 const S={p:null,projects:[],sid:null,page:"board",tab:"shot",jobs:[],cfg:{},time:0,playing:false,muted:false};
+const projectPages=["board","brief","chat","jobs"];
 let dirty={},saving=null,saveTimer,toastTimer,frame,lastTick,stageKey="",polling=false,jobSignature="";
+let pendingRemoval=[], projectLoad=0, jobsVersion=0;
 const total=()=>S.p?.shots.reduce((v,s)=>v+s.duration,0)||0;
 const shot=()=>S.p?.shots.find(s=>s.id===S.sid);
 const chosen=s=>s?.takes.find(v=>v.id===s.selected);
@@ -24,7 +27,7 @@ const options=(values,value)=>values.map(v=>`<option ${v===value?"selected":""}>
 const field=(label,content)=>`<label class="field"><span>${label}</span>${content}</label>`;
 const fieldText=(name,value,attrs="")=>`<input data-field="${name}" value="${esc(value)}" ${attrs}>`;
 const area=(name,value,rows=3,placeholder="")=>`<textarea data-field="${name}" rows="${rows}" maxlength="12000" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`;
-const kinds={board:"生成剧本与分镜",prompt:"生成提示词",video:"生成镜头",rough:"整片试拍",image:"生成资产图",export:"本地导出"};
+const kinds={board:"生成剧本与分镜",prompt:"生成提示词",video:"生成镜头",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出"};
 const statuses={running:"进行中",paused:"待继续",ready:"待采用",done:"已完成",error:"需要处理",closed:"已关闭"};
 
 async function api(path,method="GET",data){
@@ -45,7 +48,15 @@ function modal(title,body,foot=""){
 }
 function close(){if($("#dialog").open)$("#dialog").close()}
 function fail(err){const msg=err.message||String(err);if($("#dialog").open&&$(".modal-error"))$(".modal-error").textContent=msg;else toast(msg);}
-const taskChat=createChat(api,esc,fail);
+const taskChat=createChat(api,esc,fail,id=>{
+  forgetJob(id);
+  if(S.page==="chat"){S.page="jobs";render();poll().catch(fail);toast("这条任务已删除");}
+});
+const quick=createQuickFilm({api,esc,url,button,modal,close,fail,openJob:async job=>{
+  await listProjects();
+  if(!S.projects.some(p=>p.id===job.project))throw Error("这次制作的项目已删除，可以用原素材重新制作。");
+  S.page="jobs";if(await openProject(job.project))await openChat(job.id,"quick");
+}});
 const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,project:()=>S.p,shot,
   updateProject:p=>{S.p=p;stageKey="";render()},generate:async image=>{
     S.cfg=await api("/api/settings");
@@ -55,35 +66,99 @@ const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,pro
   }});
 function setProject(p,sid=null){
   taskChat.leave();
-  pause();S.p=p;S.sid=p.shots.find(s=>s.id===sid)?.id||p.shots[0]?.id||null;
+  pause();clearTimeout(saveTimer);S.p=p;S.sid=p?.shots.find(s=>s.id===sid)?.id||p?.shots[0]?.id||null;
   S.time=S.sid?startOf(S.sid):0;dirty={};stageKey="";S.tab="shot";
-  localStorage.setItem("studio-project",p.id);render();
+  if(p)localStorage.setItem("studio-project",p.id);else localStorage.removeItem("studio-project");
+  render();
 }
 async function openProject(id){
-  await flush(); const p=await api("/api/projects/"+id); S.jobs=[];jobSignature="";
-  setProject(p);await poll();
+  await flush();
+  return loadProject(id);
 }
-async function listProjects(){S.projects=await api("/api/projects");renderNav()}
+async function loadProject(id){
+  const load=++projectLoad;
+  let project;
+  try{project=await api("/api/projects/"+id);}
+  catch(err){
+    if(err.status!==404)throw err;
+    if(load===projectLoad){await reconcileProjects(await api("/api/projects"));render();}
+    return false;
+  }
+  if(load!==projectLoad)return false;
+  S.jobs=[];jobSignature="";setProject(project);await poll();return true;
+}
+async function listProjects(){S.projects=await api("/api/projects");quick.checkProjects(S.projects);renderNav()}
+async function reconcileProjects(projects){
+  S.projects=projects;quick.checkProjects(projects);
+  if(S.p&&projects.some(p=>p.id===S.p.id)){renderNav();return;}
+  projectLoad++;
+  S.jobs=[];jobSignature="";
+  if(projectPages.includes(S.page))S.page="board";
+  setProject(null);
+  if(projects.length)await loadProject(projects[0].id);
+}
+function projectSummary(p){
+  const updated=new Date(p.updated).toLocaleString("zh-CN",{hour12:false});
+  const current=p.id===S.p?.id?" · 当前打开":"";
+  return `${p.count} 个镜头 · ${p.duration} 秒 · ${p.ratio} · ${updated}${current}`;
+}
+function removalRow(p, selectable){
+  const tag=selectable?"label":"div";
+  const check=selectable?`<input type="checkbox" value="${esc(p.id)}">`:"";
+  return `<${tag} class="removal-row">${check}<span><strong>${esc(p.name)}</strong><small>${esc(projectSummary(p))}</small></span></${tag}>`;
+}
+async function manageProjects(){
+  await listProjects();
+  if(!S.projects.length){await reconcileProjects([]);return;}
+  modal("管理项目",`<div id="project-picker" class="removal-list">${S.projects.map(p=>removalRow(p,true)).join("")}</div>`,
+    button("close","取消","light")+button("ask-remove-selection","删除所选项目","light danger","trash","disabled"));
+}
+async function confirmRemoval(ids){
+  await listProjects();
+  pendingRemoval=S.projects.filter(p=>ids.includes(p.id));
+  if(!pendingRemoval.length){close();await reconcileProjects(S.projects);toast("所选项目已删除");return;}
+  const title=pendingRemoval.length===1?"删除这个项目？":`删除选中的 ${pendingRemoval.length} 个项目？`;
+  modal(title,`<div class="removal-list">${pendingRemoval.map(p=>removalRow(p,false)).join("")}</div>
+    <p class="hint">项目、分镜和任务记录将从工作台删除。素材库及本地媒体、导出文件会保留。</p>`,
+    button("close","取消","light")+button("remove-projects","确认删除","light danger","trash"));
+}
+async function removeProjects(){
+  const projects=pendingRemoval.map(({id,revision})=>({id,revision}));
+  if(!projects.length)return;
+  let remaining;
+  try{remaining=await api("/api/projects","DELETE",{projects});}
+  catch(err){
+    if(err.status===409)await confirmRemoval(projects.map(p=>p.id));
+    throw err;
+  }
+  pendingRemoval=[];close();await reconcileProjects(remaining);
+  toast(`已删除 ${projects.length} 个项目`);
+}
 function renderNav(){
-  $("#projects").innerHTML=S.projects.map(p=>`<button data-do="project" data-id="${p.id}" class="${S.p?.id===p.id?"selected":""}" title="${esc(p.name)}">${icon("folder")}<span>${esc(p.name)}</span></button>`).join("");
+  $("#projects").innerHTML=S.projects.map(p=>`<div class="project-row"><button type="button" data-do="project" data-id="${p.id}" class="project-open ${S.p?.id===p.id?"selected":""}" title="${esc(p.name)} · ${p.count} 个镜头 · ${p.duration} 秒">${icon("folder")}<span>${esc(p.name)}</span></button>
+    <button type="button" class="project-remove" data-do="ask-remove-project" data-id="${p.id}" title="删除项目" aria-label="删除项目 ${esc(p.name)}，${p.count} 个镜头，${p.duration} 秒">${icon("trash")}</button></div>`).join("");
+  $("#manage-projects").disabled=!S.projects.length;
   document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("active",b.dataset.page===(S.page==="chat"?"jobs":S.page)));
   $("#key-dot").classList.toggle("on",!!S.cfg.hasKey);
   const count=S.jobs.filter(j=>["running","ready","paused"].includes(j.status)).length;
   $("#job-count").textContent=count||"";
 }
 function header(){
-  const workspaceTitle={settings:"套餐设置",assets:"资产库"}[S.page];
-  $("#project-name").textContent=workspaceTitle||S.p.name;
-  $("#crumb-title").textContent={board:"分镜工作台",brief:"剧本与简报",jobs:"任务与导出",chat:"创作对话",assets:"资产库",settings:"套餐设置"}[S.page];
-  $(".head-actions").hidden=!!workspaceTitle;
-  $("#project-meta").hidden=!!workspaceTitle;
+  const workspaceTitle={settings:"套餐设置",assets:"资产库",quick:"快速出片"}[S.page];
+  $("#project-name").textContent=workspaceTitle||S.p?.name||"本地项目";
+  $("#crumb-title").textContent={board:"分镜工作台",brief:"剧本与简报",jobs:"任务与导出",chat:"创作对话",assets:"资产库",settings:"套餐设置",quick:"快速出片"}[S.page];
+  $(".head-actions").hidden=!!workspaceTitle||!S.p;
+  $("#project-meta").hidden=!!workspaceTitle||!S.p;
+  if(!S.p)return;
   const wide=S.p.ratio==="9:16"||S.p.ratio==="3:4"?"竖屏":S.p.ratio==="1:1"?"方形":"横屏";
   $("#project-meta").innerHTML=[[icon("ratio"),S.p.ratio+" "+wide],[icon("monitor"),S.p.quality],[icon("film"),S.p.shots.length+" 个镜头"],[icon("clock"),total()+" 秒"]].map(([i,v])=>"<span>"+i+esc(v)+"</span>").join("");
   $("#monitor-format").textContent=S.p.quality+"  /  "+S.p.ratio;
 }
 function render(){
-  if(!S.p)return;renderNav();header();
-  for(const page of ["board","brief","jobs","chat","assets","settings"])$("#"+page+"-view").hidden=S.page!==page;
+  renderNav();header();
+  const view=!S.p&&projectPages.includes(S.page)?"empty":S.page;
+  for(const page of ["board","brief","jobs","chat","assets","settings","quick","empty"])$("#"+page+"-view").hidden=view!==page;
+  if(view==="empty"){status("本地工作台");return;}
   if(S.page==="board"){timeline();inspector();stage();updateTransport();}
   if(S.page==="brief")briefPage();
   if(S.page==="jobs")jobsPage();
@@ -184,9 +259,9 @@ async function flush(){
         const current=await api("/api/projects/"+pid);
         p=await api(path,"PATCH",{...d,revision:current.revision});
       }
-      if(S.p.id===pid){S.p=p;header();timeline();updateTransport();}
+      if(S.p?.id===pid){S.p=p;header();timeline();updateTransport();}
       status(Object.keys(dirty).length?"正在编辑":"已保存到本机");
-    }catch(err){dirty={...d,...dirty};status("修改待保存");throw err;}
+    }catch(err){if(S.p?.id===pid){dirty={...d,...dirty};status("修改待保存");}throw err;}
   })();
   try{await saving}finally{saving=null}
   if(Object.keys(dirty).length)await flush();
@@ -214,13 +289,50 @@ function readForm(selector){const form=$(selector);if(!form.reportValidity())thr
 function briefPage(){
   $("#brief-view").innerHTML=`<div class="brief-grid"><section class="panel"><div class="section-head"><h2>创作简报</h2></div><form id="brief-form">${projectForm(S.p)}</form><div class="form-actions">${button("save-brief","保存简报","light","check")}${button("gen-board","生成剧本与分镜","accent","spark")}</div></section><section class="panel"><div class="section-head"><h2>剧本</h2></div><p class="copy">${esc(S.p.script||"生成并采用一份分镜草案后，剧本会显示在这里。")}</p><hr class="divider"><p class="hint">DeepSeek V4.1 Flash · 百炼 Token Plan</p></section></div>`;
 }
+function quickResult(job){
+  try{return JSON.parse(job.result)||{}}catch{return {}}
+}
+function filmActions(job){
+  const id=job.id, project=quickResult(job).project;
+  return button("watch-film","播放成片","light","play",`data-id="${id}"`)+
+    `<a class="button accent" href="/api/exports/${id}/film.mp4" download>保存 MP4</a><a class="button light" href="/api/exports/${id}/subtitles.srt" download>字幕 SRT</a>`+
+    (project?button("project","编辑分镜","light","board",`data-id="${esc(project)}"`):"");
+}
+function resumeAction(job){
+  const part=job.kind==="quick"&&quickResult(job).failedPart;
+  return part?button("retry-part","重生成第 "+part+" 段","light","",`data-id="${job.id}" data-part="${part}"`):
+    button("resume","继续原任务","light","",`data-id="${job.id}"`);
+}
+const jobTitle=j=>[kinds[j.kind]||j.kind,S.p.shots.find(s=>s.id===j.shot)?.title].filter(Boolean).join(" · ");
+const jobTime=j=>new Date(j.created).toLocaleString("zh-CN",{hour12:false});
+function askDeleteJob(id){
+  const j=S.jobs.find(job=>job.id===id);
+  if(!j)return;
+  const detail=j.status==="ready"?"删除后将无法采用这份草案。":
+    j.status==="running"?(j.kind==="export"?"工作台将停止本次导出。":"工作台将停止跟进这条任务。已提交到百炼的请求可能继续执行。"):"";
+  modal("删除这条任务？",`<div class="removal-row"><span><strong>${esc(jobTitle(j))}</strong><small>${esc(jobTime(j))} · ${esc(statuses[j.status])} · ${esc(j.message)}</small></span></div>
+    <p class="modal-copy">${detail}项目分镜、素材和已导出的文件会保留。</p>`,
+    button("close","取消","light")+button("delete-job","确认删除","light danger","trash",`data-id="${esc(id)}"`));
+}
+function forgetJob(id){
+  jobsVersion++;
+  quick.forgetJob(id);
+  S.jobs=S.jobs.filter(j=>j.id!==id);jobSignature=null;
+}
+async function deleteJob(id){
+  await api("/api/jobs/"+id,"DELETE");
+  forgetJob(id);
+  renderNav();if(S.page==="jobs"&&S.p)jobsPage();
+  if($('#dialog [data-do="delete-job"]')?.dataset.id===id)close();
+  toast("已删除这条任务");
+}
 function jobsPage(){
   const rows=S.jobs.map(j=>{
     let buttons="";
     const status=statuses[j.status];
     if(j.kind!=="export")buttons+=button("conversation","打开对话","light","",`data-id="${j.id}"`);
     if(j.status==="ready")buttons+=button("review","预览草案","accent","script",`data-id="${j.id}"`);
-    if(["paused","error"].includes(j.status)&&j.kind!=="export")buttons+=button("resume","继续原任务","light","",`data-id="${j.id}"`);
+    if(["paused","error"].includes(j.status)&&j.kind!=="export")buttons+=resumeAction(j);
     if(j.kind!=="export"&&["paused","error","ready"].includes(j.status))buttons+=button("close-job","关闭","subtle","",`data-id="${j.id}"`);
     if(j.kind==="export"&&j.status==="done")buttons+=`<a class="button light" href="/api/exports/${j.id}/film.mp4" download>MP4</a><a class="button light" href="/api/exports/${j.id}/subtitles.srt" download>SRT</a>${button("reveal","打开文件夹","light","folder",`data-id="${j.id}"`)}`;
     if(j.kind==="image"&&j.status==="done"&&library.byId(j.id))buttons+=button("asset-detail","查看资产图","light","image",`data-id="${j.id}"`);
@@ -230,33 +342,40 @@ function jobsPage(){
       const version=takes?.find(v=>v.id===j.id);
       if(version)buttons+=saveVideo(version.file);
     }
-    return `<div class="task-row"><div><div class="task-head"><b>${esc(kinds[j.kind])}${target?" · "+esc(target.title):""}</b><span class="status-pill">${esc(status)}</span></div><p class="hint">${esc(new Date(j.created).toLocaleString("zh-CN",{hour12:false}))} · ${esc(j.message)}</p></div><div class="form-actions">${buttons}</div></div>`;
+    if(j.kind==="quick"&&j.status==="done")buttons+=filmActions(j);
+    buttons+=button("ask-delete-job","删除","subtle danger","trash",`data-id="${esc(j.id)}" aria-label="删除任务 · ${esc(jobTitle(j))} · ${esc(jobTime(j))}"`);
+    return `<div class="task-row"><div><div class="task-head"><b>${esc(jobTitle(j))}</b><span class="status-pill">${esc(status)}</span></div><p class="hint">${esc(jobTime(j))} · ${esc(j.message)}</p></div><div class="form-actions">${buttons}</div></div>`;
   }).join("");
   const rough=S.p.roughs.map((v,i)=>`<p class="title-row"><span>整片试拍 · 版本 ${i+1}</span><button class="text-btn" data-do="view-rough" data-id="${v.id}">播放视频</button></p>`).join("");
   $("#jobs-view").innerHTML=`<section class="panel"><div class="section-head"><h2>任务与导出</h2>${button("rough","整片试拍","light","camera")}</div>${rough}${rows||'<div class="empty">'+icon("queue")+'还没有任务。生成分镜、镜头或导出视频后，可在这里查看进度。</div>'}</section>`;
 }
 async function poll(){
-  if(polling||!S.p)return;polling=true;const pid=S.p.id;
+  if(polling||!S.p)return;polling=true;const pid=S.p.id,version=jobsVersion,quickId=quick.jobId;
+  const current=()=>S.p?.id===pid&&jobsVersion===version;
   try{
-    const jobs=await api("/api/projects/"+pid+"/jobs");if(S.p.id!==pid)return;
+    const jobs=await api("/api/projects/"+pid+"/jobs");if(!current())return;
+    quick.checkJobs(pid,jobs,quickId);
     const sig=jobs.map(j=>j.id+j.status+j.message+(j.result||"")).join("|");
     if(S.page==="assets"||(sig!==jobSignature&&jobs.some(j=>j.kind==="image"&&j.status==="done")))await library.refresh();
-    if(S.p.id!==pid)return;
+    if(!current())return;
     if(sig!==jobSignature){
       S.jobs=jobs;renderNav();
-      if(jobs.some(j=>j.status==="done"&&["video","rough"].includes(j.kind))){
+      if(jobs.some(j=>j.status==="done"&&["video","rough","quick"].includes(j.kind))){
         if(Object.keys(dirty).length||saving)return;
         const p=await api("/api/projects/"+pid);
-        if(S.p.id!==pid||Object.keys(dirty).length||saving)return;
-        if(p.revision!==S.p.revision){S.p=p;if(S.page==="board"){stage();timeline();inspector();header();}}
+        if(!current()||Object.keys(dirty).length||saving)return;
+        if(p.revision!==S.p.revision){S.p=p;if(!S.sid&&p.shots.length)S.sid=p.shots[0].id;header();if(S.page==="board"){stage();timeline();inspector();}}
       }
       jobSignature=sig;
       if(S.page==="jobs")jobsPage();
       if(S.page==="chat")chatResult();
     }
+  }catch(err){
+    if(err.status!==404)throw err;
+    if(S.p?.id===pid){await reconcileProjects(await api("/api/projects"));toast("项目列表已更新");}
   }finally{polling=false}
 }
-async function go(page){await flush();pause();if(page!=="chat")taskChat.leave();S.page=page;render();if(page==="jobs")await poll();if(page==="assets")await library.refresh()}
+async function go(page){await flush();pause();if(page!=="chat")taskChat.leave();S.page=page;render();if(page==="jobs")await poll();if(page==="assets")await library.refresh();if(page==="quick")await quick.refresh()}
 function chatResult(){
   const j=S.jobs.find(j=>j.id===taskChat.id), el=$("#chat-result");
   el.hidden=!j;
@@ -272,7 +391,8 @@ function chatResult(){
     const take=(j.kind==="rough"?S.p.roughs:target?.takes)?.find(v=>v.id===j.id);
     if(take)actions=saveVideo(take.file);
   }
-  if(["paused","error"].includes(j.status))actions=button("resume","继续原任务","light","",`data-id="${j.id}"`);
+  if(["paused","error"].includes(j.status))actions=resumeAction(j);
+  if(j.kind==="quick"&&j.status==="done")actions=filmActions(j);
   el.innerHTML=`<span>${esc(j.message)}</span>${actions}`;
 }
 async function openChat(id,kind){
@@ -319,6 +439,7 @@ function upload(kind){
 async function reorder(ids){await flush();S.p=await api(root()+"/order","PUT",{ids,revision:S.p.revision});S.time=startOf(S.sid);render();}
 async function perform(a,el){
   if(a==="close"){close();return}
+  if(a.startsWith("quick-")){await flush();return quick.handle(a,el)}
   if(a==="play"){await playback();return}
   if(a==="mute"){S.muted=!S.muted;const v=$("#screen-video");if(v)v.muted=S.muted;updateTransport();return}
   if(a==="full"){if(document.fullscreenElement)await document.exitFullscreen();else await $("#stage-wrap").requestFullscreen();return}
@@ -326,8 +447,15 @@ async function perform(a,el){
   if(a!=="select"&&S.playing)pause();
   if(a.startsWith("asset-"))return library.handle(a,el);
   switch(a){
+    case "manage-projects":return manageProjects();
+    case "ask-remove-project":return confirmRemoval([el.dataset.id]);
+    case "ask-remove-selection":return confirmRemoval([...document.querySelectorAll("#project-picker input:checked")].map(input=>input.value));
+    case "remove-projects":return removeProjects();
     case "nav":return go(el.dataset.page);
     case "brief":return go("brief");
+    case "retry-part":await api("/api/jobs/"+el.dataset.id+"/retry-part","POST",{part:Number(el.dataset.part)});await openChat(el.dataset.id,"quick");await poll();break;
+    case "watch-film":modal("完整视频",`<video class="film-player" src="/api/exports/${el.dataset.id}/film.mp4?preview=1" controls autoplay playsinline></video>`,
+      `<a class="button accent" href="/api/exports/${el.dataset.id}/film.mp4" download>保存 MP4</a>`);break;
     case "project":S.page="board";return openProject(el.dataset.id);
     case "select":pause();S.sid=el.dataset.id;S.time=startOf(S.sid);render();break;
     case "tab":S.tab=el.dataset.tab;inspector();break;
@@ -357,6 +485,8 @@ async function perform(a,el){
     case "rough":await startCloud("rough");break;
     case "launch":{const kind=el.dataset.kind;const j=await api(root()+"/jobs","POST",{kind,shot:["prompt","video"].includes(kind)?S.sid:null});close();await openChat(j.id,kind);await poll();break}
     case "conversation":await openChat(el.dataset.id);break;
+    case "ask-delete-job":return askDeleteJob(el.dataset.id);
+    case "delete-job":return deleteJob(el.dataset.id);
     case "resume":await api("/api/jobs/"+el.dataset.id+"/resume","POST",{});await openChat(el.dataset.id);await poll();break;
     case "close-job":await api("/api/jobs/"+el.dataset.id+"/close","POST",{});await poll();break;
     case "review":{const j=S.jobs.find(j=>j.id===el.dataset.id),d=JSON.parse(j.result);
@@ -374,6 +504,13 @@ document.addEventListener("click",async event=>{
   el.dataset.busy="1";try{await perform(el.dataset.do,el)}catch(err){fail(err)}finally{delete el.dataset.busy}
 });
 document.addEventListener("submit",e=>e.preventDefault());
+document.addEventListener("change",e=>{
+  if(!e.target.matches("#project-picker input"))return;
+  const count=document.querySelectorAll("#project-picker input:checked").length;
+  const submit=$('[data-do="ask-remove-selection"]');
+  submit.disabled=!count;submit.textContent=count?`删除所选项目（${count}）`:"删除所选项目";
+});
+$("#dialog").addEventListener("close",()=>$("#dialog video")?.pause());
 $("#dialog").addEventListener("click",e=>{if(e.target===$("#dialog"))close()});
 document.addEventListener("keydown",e=>{
   if(e.code==="Space"&&!$("#dialog").open&&S.page==="board"&&!e.target.closest("input,textarea,select,button")){
@@ -390,7 +527,9 @@ window.addEventListener("beforeunload",e=>{if(Object.keys(dirty).length||saving)
 async function boot(){
   paintIcons();[S.projects,S.cfg]=await Promise.all([api("/api/projects"),api("/api/settings")]);
   const id=localStorage.getItem("studio-project");
-  await openProject(S.projects.find(v=>v.id===id)?.id||S.projects[0].id);
+  quick.checkProjects(S.projects);
+  if(S.projects.length)await openProject(S.projects.find(v=>v.id===id)?.id||S.projects[0].id);
+  else setProject(null);
   setInterval(()=>poll().catch(()=>{}),2500);
 }
 boot().catch(err=>{status("启动失败");toast(err.message)});

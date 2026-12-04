@@ -7,7 +7,7 @@ from PIL import Image
 
 from .assets import CATEGORIES, SIZES, asset_fields
 from .store import pick
-from .wan_tool import ORIGIN, ApiError, atomic_json, download, remote
+from .wan_tool import ORIGIN, ApiError, atomic_json, download, ensure_job_exists, remote
 
 
 MODEL = "qwen-image-3.0-pro"
@@ -37,6 +37,7 @@ def receipt(folder, key, request):
     if record.is_file():
         return json.loads(record.read_text("utf-8"))
     body = payload(request)
+    ensure_job_exists(folder)
     claim = folder / "image-submitted"
     try:
         claim.touch(exist_ok=False)
@@ -70,6 +71,7 @@ def run(folder, key):
     (folder / "error.json").unlink(missing_ok=True)
     atomic_json(folder / "progress.json", {"status": "IMAGE_GENERATING"})
     result = receipt(folder, key, request)
+    ensure_job_exists(folder)
     atomic_json(folder / "progress.json", {"status": "IMAGE_DOWNLOADING"})
     download(result["url"], folder / "asset.png", validate=validate_png)
     atomic_json(folder / "result.json", {"request_id": result["request_id"], "model": MODEL})

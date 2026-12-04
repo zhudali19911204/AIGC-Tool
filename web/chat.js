@@ -4,7 +4,7 @@ const states = {starting:"正在连接", responding:"正在回复", stopping:"�
 const toolStates = {pending:"等待", in_progress:"进行中", completed:"完成", failed:"失败"};
 const choices = {proceed_once:"允许一次", cancel:"拒绝", proceed_always:"总是允许"};
 
-export function createChat(api, esc, report) {
+export function createChat(api, esc, report, onRemoved) {
   const input = $("#chat-input"), stream = $("#chat-stream"), permissions = $("#chat-permissions");
   let job = null, state = null, timer = null, polling = false, posting = false;
   let permissionKey = "", messageKey = "", epoch = 0, changes = 0;
@@ -64,12 +64,24 @@ export function createChat(api, esc, report) {
     polling = posting = false;
   }
 
+  async function readChat(id, current) {
+    try {
+      return await api("/api/jobs/" + id + "/chat");
+    } catch (error) {
+      if (current !== epoch) return;
+      if (error.status !== 404) throw error;
+      leave();
+      drafts.delete(id);
+      onRemoved(id);
+    }
+  }
+
   async function refresh() {
     if (!job || polling || posting) return;
     const current = epoch, before = changes;
     polling = true;
     try {
-      const data = await api("/api/jobs/" + job.id + "/chat");
+      const data = await readChat(job.id, current);
       if (current === epoch && before === changes && !posting) render(data);
     } finally {
       if (current === epoch) polling = false;
@@ -87,7 +99,7 @@ export function createChat(api, esc, report) {
     permissions.replaceChildren();
     controls();
     const path = "/api/jobs/" + target.id + "/chat";
-    const data = await api(path);
+    const data = await readChat(target.id, current);
     if (current !== epoch) return;
     render(data);
     timer = setInterval(() => refresh().catch(report), 800);

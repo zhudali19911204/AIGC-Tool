@@ -30,6 +30,17 @@ def atomic_json(path, data):
     os.replace(temp, path)
 
 
+def ensure_job_exists(folder):
+    # One worker may outlive its chat process. Quick-film parts share their parent's job.
+    job = folder.parent if re.fullmatch(r"part-\d+", folder.name) else folder
+    if job.parent.name != "runs" or not re.fullmatch(r"[a-f0-9]{32}", job.name):
+        return
+    database = job.parent.parent / "studio.sqlite3"
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=20)) as con:
+        if not con.execute("SELECT 1 FROM jobs WHERE id=?", (job.name,)).fetchone():
+            raise InterruptedError("任务已删除。")
+
+
 def remote(url, key, body=None, *, asynchronous=True, timeout=90):
     headers = {"Authorization": "Bearer " + key}
     if body is not None:
@@ -75,6 +86,7 @@ def submit_once(folder, key, request):
                 return row[0]
             raise RuntimeError("上次提交尚未取得任务编号。请先在百炼核对任务记录，避免重复扣减额度。")
         data = payload(folder, request)
+        ensure_job_exists(folder)
         con.execute("INSERT INTO submission VALUES(1,NULL)")
         con.commit()
         try:
@@ -150,11 +162,13 @@ def retrieve_result(folder, key, task):
     (folder / "error.json").unlink(missing_ok=True)
     status_path = folder / "progress.json"
     for _ in range(160):
+        ensure_job_exists(folder)
         last = remote(ORIGIN + "/api/v1/tasks/" + urllib.parse.quote(task, safe=""), key)
         out = last.get("output", {})
         status = out.get("task_status", "")
         atomic_json(status_path, {"task_id": task, "status": status})
         if status == "SUCCEEDED":
+            ensure_job_exists(folder)
             download(out["video_url"], folder / "video.mp4")
             atomic_json(folder / "result.json", {"task_id": task, "usage": last.get("usage", {})})
             return

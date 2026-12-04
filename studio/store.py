@@ -152,11 +152,14 @@ class Store:
         for part in ("media", "runs", "exports"):
             (self.root / part).mkdir(parents=True, exist_ok=True)
         with self.db(write=True) as con:
+            first_workspace = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'").fetchone() is None
             con.execute("""CREATE TABLE IF NOT EXISTS image_assets (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, prompt TEXT NOT NULL,
                 file TEXT UNIQUE NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0)""")
             con.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated TEXT NOT NULL)")
+            con.execute("CREATE TABLE IF NOT EXISTS quick_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, job TEXT NOT NULL UNIQUE)")
+            con.execute("CREATE TABLE IF NOT EXISTS retained_exports (id TEXT PRIMARY KEY, project TEXT NOT NULL)")
             con.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, shot TEXT, kind TEXT NOT NULL,
                 status TEXT NOT NULL, message TEXT NOT NULL, created TEXT NOT NULL, result TEXT, owner INTEGER, chat_owner INTEGER)""")
@@ -165,7 +168,7 @@ class Store:
                 con.execute("ALTER TABLE jobs ADD COLUMN owner INTEGER")
             if "chat_owner" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN chat_owner INTEGER")
-            if not con.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+            if first_workspace:
                 self.put(con, sample())
             active = con.execute("SELECT id,owner FROM jobs WHERE kind='export' AND status='running'").fetchall()
             for row in active:
@@ -224,7 +227,44 @@ class Store:
     def list_projects(self):
         with self.db() as con:
             docs = [json.loads(row[0]) for row in con.execute("SELECT body FROM projects ORDER BY updated DESC, rowid DESC")]
-        return [dict(id=p["id"], name=p["name"], count=len(p["shots"]), ratio=p["ratio"]) for p in docs]
+        return [dict(id=p["id"], name=p["name"], count=len(p["shots"]), ratio=p["ratio"],
+                     duration=sum(s["duration"] for s in p["shots"]), revision=p["revision"], updated=p["updated"]) for p in docs]
+
+    def delete_projects(self, selected, session_phases):
+        if not isinstance(selected, list) or not selected:
+            raise Problem("请选择要删除的项目。")
+        versions = {}
+        for item in selected:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                raise Problem("项目选择无效。")
+            revision = item.get("revision")
+            if revision is not None and (type(revision) is not int or revision < 0):
+                raise Problem("项目版本无效。")
+            versions[item["id"]] = revision
+        ids = (json.dumps(list(versions)),)
+        with self.db(write=True) as con:
+            names = {}
+            for row in con.execute("SELECT id,body FROM projects WHERE id IN (SELECT value FROM json_each(?))", ids):
+                p = json.loads(row["body"])
+                if versions[p["id"]] not in (None, p["revision"]):
+                    raise Problem(f"「{p['name']}」刚刚有更新，请重新核对后删除。", 409)
+                names[p["id"]] = p["name"]
+            jobs = con.execute("SELECT * FROM jobs WHERE project IN (SELECT value FROM json_each(?))", ids).fetchall()
+            for job in jobs:
+                phase = session_phases.get(job["id"])
+                if phase:
+                    busy = phase not in ("idle", "offline")
+                else:
+                    busy = process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"]))
+                if busy:
+                    raise Problem(f"「{names.get(job['project'], '所选项目')}」还有运行中的任务或会话。请等待任务结束，或先在创作对话中停止回复。", 409)
+            con.execute("DELETE FROM jobs WHERE project IN (SELECT value FROM json_each(?))", ids)
+            con.execute("DELETE FROM retained_exports WHERE project IN (SELECT value FROM json_each(?))", ids)
+            con.execute("""UPDATE jobs SET result=json_set(result,'$.project',NULL)
+                           WHERE kind='quick' AND status='done' AND json_valid(result)
+                           AND json_extract(result,'$.project') IN (SELECT value FROM json_each(?))""", ids)
+            con.execute("DELETE FROM projects WHERE id IN (SELECT value FROM json_each(?))", ids)
+            return [j["id"] for j in jobs]
 
     def asset(self, key):
         if not isinstance(key, str) or not re.fullmatch(r"(demo/[a-z]+\.jpg|media/[a-f0-9]{32}\.(jpg|png|mp4|wav|mp3|m4a))", key):
@@ -233,6 +273,8 @@ class Store:
 
     def jobs(self, pid):
         with self.db() as con:
+            if not con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
+                raise Problem("找不到这个项目。", 404)
             return [dict(r) for r in con.execute("SELECT * FROM jobs WHERE project=? ORDER BY created DESC, rowid DESC", (pid,))]
 
     def job(self, jid):
@@ -250,7 +292,23 @@ class Store:
                         (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind == "export" else None))
         return jid
 
+    def delete_job(self, jid):
+        with self.db(write=True) as con:
+            con.execute("""INSERT OR IGNORE INTO retained_exports (id, project)
+                           SELECT id, project FROM jobs
+                           WHERE id=? AND kind IN ('export','quick') AND status='done'""", (jid,))
+            con.execute("DELETE FROM jobs WHERE id=?", (jid,))
+
+    def export_project(self, jid):
+        with self.db() as con:
+            row = con.execute("""SELECT project FROM jobs WHERE id=? AND kind IN ('export','quick') AND status='done'
+                                 UNION ALL SELECT project FROM retained_exports WHERE id=?""", (jid, jid)).fetchone()
+            if not row:
+                raise Problem("该导出文件尚未就绪。", 404)
+            return self.get(con, row["project"])
+
     def set_job(self, jid, status, message, result=None, expected=None):
         with self.db(write=True) as con:
-            con.execute("UPDATE jobs SET status=?, message=?, result=? WHERE id=? AND (? IS NULL OR status=?)",
-                        (status, message, result, jid, expected, expected))
+            updated = con.execute("UPDATE jobs SET status=?, message=?, result=? WHERE id=? AND (? IS NULL OR status=?)",
+                                  (status, message, result, jid, expected, expected))
+            return updated.rowcount > 0

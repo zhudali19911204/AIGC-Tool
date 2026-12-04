@@ -78,7 +78,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   async function pick() {
     const p=project(), s=shot();
     await refresh();
-    if(project().id!==p.id||shot()?.id!==s.id)return;
+    if(project()?.id!==p.id||shot()?.id!==s.id)return;
     picker = {pid:p.id, sid:s.id, revision:p.revision, ids:[...s.assetIds], original:[...s.assetIds], max:s.reference?9:10};
     modal("选择分镜资产图",'<div class="library-search"><input id="picker-search" type="search" aria-label="查找资产" placeholder="搜索人物或场景"><span class="hint" id="picker-count"></span></div><div id="picker-grid" class="picker-grid"></div>',
       button("close","取消","light")+button("asset-apply","应用到镜头","accent","check"));
@@ -87,7 +87,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
 
   async function assign(pid,sid,revision,ids) {
     const updated=await api(`/api/projects/${pid}/shots/${sid}`,"PATCH",{revision,assetIds:ids});
-    if(project().id===pid)updateProject(updated);
+    if(project()?.id===pid)updateProject(updated);
   }
 
   async function handle(action, el) {
@@ -95,7 +95,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     switch(action) {
       case "asset-filter": category=el.dataset.category;render();break;
       case "asset-upload": fields("upload");break;
-      case "asset-generate": fields("generate");break;
+      case "asset-generate": if(!project())throw Error("请先新建项目，以便保存生图任务。");fields("generate");break;
       case "asset-edit": fields("edit",byId(id));break;
       case "asset-detail": await refresh();detail(id);break;
       case "asset-submit": {
@@ -127,8 +127,10 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   }
 
   async function reloadProject() {
-    const pid=project().id, updated=await api("/api/projects/"+pid);
-    if(project().id===pid) updateProject(updated);
+    const pid=project()?.id;
+    if(!pid)return;
+    const updated=await api("/api/projects/"+pid);
+    if(project()?.id===pid) updateProject(updated);
   }
   $("#library-search").addEventListener("input",render);
   $("#library-scope").addEventListener("change",render);

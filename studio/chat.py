@@ -257,7 +257,10 @@ class Conversation:
             self.phase = "responding"
             if add_context and text == "/studio-task":
                 count = sum(p["type"] == "image" for p in blocks)
-                text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
+                if json.loads((self.folder / "input.json").read_text("utf-8-sig")).get("kind") == "quick":
+                    text = f"生成完整视频 · 已附 {count} 张人物与场景素材"
+                else:
+                    text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
             self._add("user", text)
             self._changed(True)
 

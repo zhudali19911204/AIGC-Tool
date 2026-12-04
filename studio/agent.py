@@ -2,18 +2,20 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from ctypes import wintypes
 from pathlib import Path
 from threading import RLock
 
 from .chat import Conversation, transcript
 from .assets import CATEGORIES, SIZES, add_asset, asset_fields
-from . import image_tool
-from .store import Problem, new_project, new_shot, pick, process_alive, shot_assets, shot_by_id, string, uid
+from . import export, image_tool, quickfilm
+from .store import Problem, new_project, new_shot, now, pick, process_alive, shot_assets, shot_by_id, string, uid
 from .vision import shot_references
 from .wan_tool import ORIGIN, SUBMIT, atomic_json
 
@@ -207,50 +209,101 @@ class Agent:
             meta["refs"].append(name)
         atomic_json(folder / "input.json", meta)
 
+    def write_run(self, folder, kind, meta, refs, command):
+        commands = folder / ".qwen/commands"
+        commands.mkdir(parents=True)
+        spec = self.providers()
+        provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
+                    "baseUrl": spec["textBase"], "envKey": ENV_KEY}
+        if kind in ("prompt", "quick"):
+            provider["generationConfig"] = {"modalities": {"image": True}}
+        atomic_json(commands.parent / "settings.json", {
+            "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
+            "modelProviders": {"openai": [provider]}})
+        self.write_inputs(folder, meta, refs)
+        if kind in ("video", "rough", "image", "quick"):
+            is_wan = kind in ("video", "rough")
+            exe = Path(sys.executable)
+            if exe.name.lower() == "pythonw.exe":
+                exe = exe.with_name("python.exe")
+            if is_wan:
+                shutil.copyfile(self.store.resources / "studio/wan_tool.py", folder / "wan_tool.py")
+            flag = "--wan-worker" if is_wan else "--" + kind + "-worker"
+            if getattr(sys, "frozen", False):
+                args = [str(exe), flag]
+            elif is_wan:
+                args = [str(exe), "wan_tool.py"]
+            else:
+                args = [str(exe), str(self.store.resources / "app.py"), flag]
+            if kind == "quick":
+                calls = []
+                for i in range(1, len(meta["segments"]) + 1):
+                    calls.append(f"第 {i} 段 " + self.shell_command(folder, f"run-part-{i:02}", [*args, str(i)]))
+                command = command.replace("COMMANDS", "\n".join(calls))
+            else:
+                command = command.replace("COMMAND", self.shell_command(folder, "run-wan" if is_wan else "run-image", args))
+        (commands / "studio-task.md").write_text(command, encoding="utf-8")
+
+    @staticmethod
+    def shell_command(folder, name, args):
+        if os.name != "nt":
+            return shlex.join(args)
+        cmd = subprocess.list2cmdline(args).replace("%", "%%")
+        (folder / (name + ".cmd")).write_bytes(("@echo off\r\nchcp 65001 >nul\r\n" + cmd +
+            "\r\nif errorlevel 1 (\r\n  if exist error.json type error.json\r\n  exit /b 1\r\n)\r\n").encode())
+        return "cmd.exe /d /c " + name + ".cmd"
+
     def create(self, pid, kind, sid, image=None):
         p = self.store.read(pid)
         meta, refs, command = self.prepare(p, kind, sid, image)
         self.require_ready()
         jid = self.store.add_job(pid, sid, kind, "等待 Qwen Code 交互会话")
-        folder = self.store.root / "runs" / jid
         try:
-            commands = folder / ".qwen/commands"
-            commands.mkdir(parents=True)
-            spec = self.providers()
-            provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
-                        "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-            if kind == "prompt":
-                provider["generationConfig"] = {"modalities": {"image": True}}
-            atomic_json(commands.parent / "settings.json", {
-                "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
-                "modelProviders": {"openai": [provider]}})
-            self.write_inputs(folder, meta, refs)
-            if kind in ("video", "rough", "image"):
-                if kind != "image":
-                    shutil.copyfile(self.store.resources / "studio/wan_tool.py", folder / "wan_tool.py")
-                flag = "--image-worker" if kind == "image" else "--wan-worker"
-                exe = Path(sys.executable)
-                if exe.name.lower() == "pythonw.exe":
-                    exe = exe.with_name("python.exe")
-                if getattr(sys, "frozen", False):
-                    args = [str(exe), flag]
-                elif kind == "image":
-                    args = [str(exe), str(self.store.resources / "app.py"), flag]
-                else:
-                    args = [str(exe), "wan_tool.py"]
-                if os.name == "nt":
-                    launcher = "run-image.cmd" if kind == "image" else "run-wan.cmd"
-                    cmd = subprocess.list2cmdline(args).replace("%", "%%")
-                    (folder / launcher).write_bytes(("@echo off\r\nchcp 65001 >nul\r\n" + cmd + "\r\n").encode())
-                    command = command.replace("COMMAND", "cmd.exe /d /c " + launcher)
-                else:
-                    command = command.replace("COMMAND", shlex.join(args))
-            (commands / "studio-task.md").write_text(command, encoding="utf-8")
+            self.write_run(self.store.root / "runs" / jid, kind, meta, refs, command)
             self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
             raise
         return jid
+
+    def start_quick(self, data):
+        request_id = data.get("requestId")
+        if not isinstance(request_id, str) or not re.fullmatch("[a-f0-9]{32}", request_id):
+            raise Problem("制作请求标识无效，请刷新后重试。")
+        spec = quickfilm.settings(data)
+        digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+        with self.lock:
+            with self.store.db(write=True) as con:
+                previous = con.execute("""SELECT r.digest,j.id,j.project FROM quick_requests r LEFT JOIN jobs j ON j.id=r.job
+                                          WHERE r.id=?""", (request_id,)).fetchone()
+                if previous:
+                    if previous["project"] is None:
+                        raise Problem("这次制作的任务已删除，可以用原素材重新制作。", 410)
+                    if previous["digest"] != digest:
+                        raise Problem("这次制作的素材或参数已经改变，请重新发起。", 409)
+                    return {"id": previous["id"], "project": previous["project"]}
+                self.require_ready()
+                if not export.ffmpeg():
+                    raise Problem("请先运行 setup.cmd 安装视频剪辑组件。", 422)
+                meta, refs = quickfilm.inputs(con, spec)
+                p = new_project(meta)
+                jid = uid()
+                p["quickJob"] = jid
+                p["quickAssets"] = spec["assetIds"]
+                self.store.put(con, p)
+                con.execute("""INSERT INTO jobs(id, project, kind, status, message, created)
+                               VALUES(?,?,'quick','paused','等待连接创作对话',?)""", (jid, p["id"], now()))
+                con.execute("INSERT INTO quick_requests VALUES(?,?,?)", (request_id, digest, jid))
+                runs = self.store.root / "runs"
+                with tempfile.TemporaryDirectory(dir=runs) as tmp:
+                    prepared = Path(tmp) / "prepared"
+                    self.write_run(prepared, "quick", meta, refs, quickfilm.INSTRUCTIONS)
+                    prepared.rename(runs / jid)
+            try:
+                self.launch(jid, new=True)
+            except (OSError, Problem) as exc:
+                self.store.set_job(jid, "error", str(exc)[:500])
+            return {"id": jid, "project": p["id"]}
 
     def require_ready(self):
         if not self.key().startswith("sk-sp-"):
@@ -287,8 +340,11 @@ class Agent:
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
             prompt_job = job["kind"] == "prompt"
+            visual_job = job["kind"] in ("prompt", "quick")
             with self.store.db(write=True) as con:
                 job = con.execute("SELECT status,owner,chat_owner,project,shot FROM jobs WHERE id=?", (jid,)).fetchone()
+                if not job:
+                    raise Problem("任务已删除。", 404)
                 if process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"])):
                     raise Problem("此任务仍在另一个工作台或旧版会话中运行。结束原会话后可在这里继续。", 409)
                 if prompt_job and "referenceLabels" not in read_json(folder / "input.json"):
@@ -311,7 +367,7 @@ class Agent:
                     with self.store.db(write=True) as db:
                         db.execute("UPDATE jobs SET chat_owner=NULL WHERE id=? AND chat_owner=?", (jid, child.pid))
                 session = Conversation(folder, child, env[ENV_KEY], prompt, find_previous=not new,
-                                       on_close=release_owner, shot_prompt=prompt_job)
+                                       on_close=release_owner, shot_prompt=visual_job)
                 self.sessions[jid] = session
                 con.execute("UPDATE jobs SET chat_owner=? WHERE id=?", (child.pid, jid))
                 if job["status"] not in ("ready", "done", "closed") and prompt:
@@ -336,6 +392,7 @@ class Agent:
 
     def active_session(self, jid):
         with self.lock:
+            self.store.job(jid)
             session = self.sessions.get(jid)
             if not session or session.phase == "offline":
                 raise Problem("会话已经结束，请重新打开对话。", 409)
@@ -346,11 +403,38 @@ class Agent:
             for session in self.sessions.values():
                 session.stop()
 
+    def delete_projects(self, selected):
+        with self.lock:
+            jobs = self.store.delete_projects(selected, {jid: session.phase for jid, session in self.sessions.items()})
+            for jid in jobs:
+                session = self.sessions.pop(jid, None)
+                if session:
+                    session.stop()
+
+    def delete_job(self, jid):
+        with self.lock:
+            self.store.delete_job(jid)
+            session = self.sessions.pop(jid, None)
+        if session:
+            session.stop()
+
+    def reap_deleted_sessions(self):
+        with self.lock:
+            if not self.sessions:
+                return
+            with self.store.db() as con:
+                rows = con.execute("""SELECT value FROM json_each(?)
+                                      WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=json_each.value)""",
+                                   (json.dumps(list(self.sessions)),))
+                removed = [self.sessions.pop(row[0]) for row in rows]
+        for session in removed:
+            session.stop()
+
     def sync(self, job):
         video_job = job["kind"] in ("video", "rough")
         if job["kind"] == "export" or job["status"] not in ("running", "paused", "error", "ready"):
             return
-        if job["status"] == "error" and not (video_job or job["kind"] == "image"):
+        if job["status"] == "error" and not (video_job or job["kind"] in ("image", "quick")):
             return
         jid = job["id"]
         folder = self.store.root / "runs" / jid
@@ -360,8 +444,11 @@ class Agent:
             error = folder / "error.json"
             if not result.is_file():
                 if error.is_file():
-                    if job["status"] != "error":
-                        self.store.set_job(jid, "error", str(read_json(error).get("message", "任务失败"))[:500], expected=job["status"])
+                    failure = read_json(error)
+                    failed_part = failure.get("failedPart") if job["kind"] == "quick" else None
+                    info = json.dumps({"failedPart": failed_part}) if type(failed_part) is int else None
+                    if job["status"] != "error" or job["result"] != info:
+                        self.store.set_job(jid, "error", str(failure.get("message", "任务失败"))[:500], info, expected=job["status"])
                 elif session and (session.phase == "offline" or session.failure):
                     if job["status"] == "running":
                         self.store.set_job(jid, "paused", session.failure or "会话已暂停，可以继续对话。", expected="running")
@@ -373,11 +460,15 @@ class Agent:
                     if session and session.pending:
                         label = "等待你在对话中确认"
                     elif (folder / "progress.json").is_file():
-                        state = read_json(folder / "progress.json").get("status")
+                        progress = read_json(folder / "progress.json")
                         label = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频",
-                                 "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图"}.get(state)
+                                 "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图"}.get(progress.get("status"))
+                        if job["kind"] == "quick":
+                            label = str(progress.get("message", "正在制作完整视频"))[:300]
                     elif session:
                         label = {"responding": "正在回复", "idle": "等待你的回复"}.get(session.phase)
+                        if job["kind"] == "quick" and session.phase == "responding":
+                            label = "DeepSeek 正在编排分镜"
                     if label and (label != job["message"] or job["status"] != "running"):
                         self.store.set_job(jid, "running", label, expected=job["status"])
                 return
@@ -391,13 +482,17 @@ class Agent:
                 out = json.loads(raw.decode("utf-8-sig"))
                 if not isinstance(out, dict):
                     raise Problem("会话结果应为 JSON 对象。")
-                if job["kind"] == "image":
+                if job["kind"] == "quick":
+                    if out.get("completed") is not True:
+                        raise Problem("正在等待完整视频文件。")
+                    quickfilm.import_finished(self.store, job, folder)
+                elif job["kind"] == "image":
                     fields = asset_fields(read_json(folder / "input.json"), require_prompt=True)
                     file = "media/" + jid + ".png"
                     dest = self.store.asset(file)
                     with self.store.db(write=True) as con:
-                        status = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0]
-                        if status not in ("running", "paused", "error"):
+                        row = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
+                        if not row or row["status"] not in ("running", "paused", "error"):
                             return
                         source = dest if dest.is_file() else folder / "asset.png"
                         image_tool.validate_png(source)
@@ -408,8 +503,8 @@ class Agent:
                 elif video_job:
                     dest = self.store.asset("media/" + jid + ".mp4")
                     with self.store.db(write=True) as con:
-                        status = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0]
-                        if status not in ("running", "paused", "error"):
+                        row = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
+                        if not row or row["status"] not in ("running", "paused", "error"):
                             return
                         p = self.store.get(con, job["project"])
                         take = dict(id=jid, file="media/" + jid + ".mp4", source="万相", task=out.get("task_id", ""))

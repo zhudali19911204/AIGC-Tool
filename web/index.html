@@ -16,18 +16,23 @@
     <button class="new-project" data-do="new-project"><i data-icon="plus"></i>新建项目</button>
     <div class="rail-label">工作空间</div>
     <nav id="nav">
+      <button data-do="nav" data-page="quick"><i data-icon="clap"></i>快速出片</button>
       <button data-do="nav" data-page="board"><i data-icon="board"></i>分镜工作台</button>
       <button data-do="nav" data-page="brief"><i data-icon="script"></i>剧本与简报</button>
       <button data-do="nav" data-page="assets"><i data-icon="layers"></i>资产库</button>
       <button data-do="nav" data-page="jobs"><i data-icon="queue"></i>任务与导出<span id="job-count"></span></button>
     </nav>
-    <div class="rail-label project-label">项目列表</div>
+    <div class="rail-label project-label"><span>项目列表</span><button type="button" class="text-btn" id="manage-projects" data-do="manage-projects" title="选择要删除的项目">管理</button></div>
     <div id="projects" class="projects"></div>
     <div class="rail-foot"><button data-do="settings"><i data-icon="sliders"></i><span>套餐设置<small>百炼 Token Plan</small></span><b id="key-dot" class="dot"></b></button></div>
   </aside>
   <main>
     <div class="crumbbar"><span class="crumb"><i data-icon="folder"></i>本地项目<span>/</span><b id="crumb-title">工作台</b></span><span class="save-status" id="save-status" role="status"></span></div>
     <div class="project-head"><div><h1 id="project-name">分镜工作台</h1><div id="project-meta" class="meta"></div></div><div class="head-actions"><button class="button light" data-do="brief"><i data-icon="pencil"></i>创作简报</button><button class="button accent" data-do="export"><i data-icon="export"></i>导出视频</button></div></div>
+    <section id="empty-view" class="wide-view" hidden><div class="panel empty-projects">
+      <i data-icon="folder"></i><h2>还没有项目</h2>
+      <div class="form-actions"><button type="button" class="button light" data-do="new-project">新建项目</button><button type="button" class="button accent" data-do="nav" data-page="quick">快速出片</button></div>
+    </div></section>
     <section id="board-view">
       <div class="studio-grid">
         <div class="left-stack">
@@ -38,6 +43,35 @@
           <section class="panel timeline"><header class="panel-head"><h2><i data-icon="film"></i>分镜序列 <small id="shot-count"></small></h2><button class="text-btn" data-do="add"><i data-icon="plus"></i>添加镜头</button></header><div id="strip" class="strip"></div></section>
         </div>
         <section class="panel inspector"><header class="panel-head"><h2><i data-icon="sliders"></i>镜头详情</h2><span class="mono" id="inspector-no"></span></header><div id="inspector"></div></section>
+      </div>
+    </section>
+    <section id="quick-view" class="wide-view" hidden>
+      <div class="quick-layout">
+        <section class="panel quick-materials">
+          <div class="section-head"><h2>人物与场景</h2><span class="hint" id="quick-count"></span></div>
+          <div id="quick-groups"></div>
+          <p class="hint" id="quick-upload-status" role="status">可上传 JPG、PNG 或 WebP，也可以选用资产库里的图片。</p>
+        </section>
+        <section class="panel quick-settings">
+          <div class="section-head"><h2>制作设置</h2></div>
+          <form id="quick-form">
+            <label class="field"><span>短片创意</span><textarea rows="3" name="brief" maxlength="12000" placeholder="如：女孩推开客厅的门，向家人拜年。留空时按素材自由创作。"></textarea></label>
+            <label class="field"><span>片名（选填）</span><input name="name" maxlength="100" placeholder="根据创意或素材自动命名"></label>
+            <label class="field"><span>视觉风格（选填）</span><input name="style" maxlength="400" placeholder="如：暖色调、写实、自然光"></label>
+            <div class="quick-specs">
+              <label class="field"><span>时长（秒）</span><input name="target" type="number" min="2" max="600" step="1" value="15" required></label>
+              <label class="field"><span>画幅</span><select name="ratio"><option>9:16</option><option>16:9</option><option>1:1</option><option>3:4</option><option>4:3</option><option>21:9</option></select></label>
+              <label class="field"><span>分辨率</span><select name="quality"><option>480P</option><option selected>720P</option><option>1080P</option></select></label>
+            </div>
+            <label class="check"><input name="captions" type="checkbox" checked>将台词字幕嵌入成片</label>
+          </form>
+          <div class="quick-submit">
+            <p id="quick-estimate" class="hint"></p>
+            <button type="button" class="button accent wide" data-do="quick-start"><i data-icon="spark"></i><span id="quick-start-label">一键生成完整视频</span></button>
+            <button type="button" class="text-btn" data-do="quick-again" hidden>用相同素材制作新版本</button>
+            <p class="hint">成片和可编辑分镜会保存为独立项目。使用百炼套餐额度，工具确认会显示在创作对话中。</p>
+          </div>
+        </section>
       </div>
     </section>
     <section id="brief-view" class="wide-view" hidden></section>
