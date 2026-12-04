@@ -1,0 +1,61 @@
+# 映格 · 桌面分镜工作台
+
+适用于 Windows 的本地短视频工作台。JavaScript 提供分镜编辑与预览，Python 管理 SQLite 项目、生成任务、媒体文件和 FFmpeg 导出。
+
+## 第一次打开
+
+1. 双击项目目录的「映格分镜工作台.exe」，也可以双击 Start.cmd 运行源代码版。新电脑从源码安装时，先安装 Python 3.10+、Node.js 22+，再双击 setup.cmd。
+2. 在「套餐设置」查看模型和接口。填写一次百炼 Token Plan 专属 Key 后点击「保存配置」。已配置的电脑可以直接开始创作。Windows 使用当前用户的 DPAPI 加密密钥。
+3. 打开自带的「雨巷咖啡馆」项目，点击播放预览。点击「导出视频 → 分镜预演」可将四张参考图和字幕导出为 20 秒 MP4。
+
+## 用套餐生成
+
+点击「开始对话」后，在映格内查看回复、补充要求和确认工具操作。需要确认视频命令时，对话中会显示本次任务的命令和可选操作。可切换到其他镜头，在「任务与导出 → 打开对话」返回原会话。单镜头视频会出现在分镜卡的「版本」里，也可从已完成的任务直接保存 MP4。
+
+Windows 版使用系统信任的证书验证百炼连接。升级前已在旧终端运行的任务，可以在该会话结束后从映格内继续。[Node.js 系统证书说明](https://nodejs.org/learn/http/enterprise-network-configuration)
+
+- 在「剧本与简报」填写主题、风格、画幅和目标时长，点击「生成剧本与分镜」，即可在创作对话中和已配置的 DeepSeek 模型交流。
+- 在「任务与导出」预览草案并采用。已有镜头的项目会将新方案保存为另一个项目，方便比较。每张卡都可以编辑画面、台词、参考图和万相提示词。
+- 在「镜头详情 → 提示词」可以看到本次生成会使用的图片。点击「生成提示词」，映格会把当前镜头的参考图、已选人物及场景资产图，连同画面描述、运镜和台词发给百炼云端 DeepSeek。结果可先在映格里预览，再采用到镜头。没有配图时可选择按镜头文字生成。[百炼 DeepSeek 图像输入说明](https://help.aliyun.com/zh/model-studio/deepseek-api)
+- 点击「生成此镜头」生成一个万相版本。Qwen Code 在后台处理当前对话，映格显示实时回复、操作确认和下载进度，并自动导入完成的视频。网络中断后，可点击「继续原任务」按已有编号取回结果。
+- 在「版本」选择要使用的视频，或导入本地 MP4。可以拖动分镜卡调整顺序，也可以使用镜头详情中的前后移动按钮。总时长在 2–30 秒时，「任务与导出 → 整片试拍」可生成整个分镜序列的一个视频版本。
+- 正式成片使用每个镜头选中的视频版本。预演允许混用视频、参考图和镜头名卡。导出可以嵌入字幕、混入导入的旁白，并另存 SRT。在完成的任务上点击「打开文件夹」查看文件。
+
+## 人物与场景资产
+
+1. 打开「资产库 → 生成资产图」，选择人物或场景，填写名称和画面描述，选择横幅、竖幅或方形。可以沿用当前项目的视觉风格。千问在映格的创作对话中生成一张 PNG，完成后自动加入资产库。已有图片可通过「导入图片」加入。
+2. 在「分镜工作台」选中镜头，在「镜头详情 → 分镜资产图」点击「选择资产图」，勾选人物和场景，再点击「应用到镜头」。同一资产可用于多个项目和镜头。
+3. 生成镜头视频时，映格会把图片及其名称一起交给万相。单独上传的镜头参考图排在首位，其余图片按选入顺序编号。每次生成合计最多十张，整片试拍中重复引用的资产只占一张。镜头没有视频和单独参考图时，预演会使用第一张资产图。
+
+在资产库中可以按类别和名称查找图片。打开图片可编辑名称和描述、保存到本机、归档或恢复。归档后，已引用的镜头仍可使用该图。移除所有镜头引用后可以永久删除。
+
+## 模型与本机数据
+
+| 用途 | 模型 | Token Plan 接入地址 |
+|---|---|---|
+| 剧本、分镜和提示词 | deepseek-v4.1-flash，也可选择 1017 快照 | https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 |
+| 人物与场景资产图 | qwen-image-3.0-pro | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation |
+| 镜头和整片试拍 | wan3.0-video | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis |
+| 视频任务查询 | 使用提交后返回的 task_id | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/tasks/{task_id} |
+
+百炼将套餐模型调用限定在编程工具或智能体的交互会话。映格通过 Qwen Code 的 ACP 接口承载交互会话，并使用项目级 Slash Command 执行用户发起的任务。消耗按套餐 Credits 计算，实际用量见百炼订阅页面。[百炼使用范围](https://help.aliyun.com/zh/model-studio/token-plan-permissions-and-usage) · [视频接入](https://help.aliyun.com/zh/model-studio/token-plan-video-generation) · [Qwen Code 配置](https://help.aliyun.com/zh/model-studio/qwen-code)
+
+图像生成使用同一把北京地域套餐密钥。接口返回的原图会保存到本机，图片下载中断时可在原任务中继续下载。[百炼图像生成接口](https://help.aliyun.com/zh/model-studio/token-plan-image-generation)
+
+默认数据目录是程序旁的 workspace-data。目录内的 studio.sqlite3 保存项目，media 保存素材，runs 保存任务及云端任务编号，exports 保存 MP4 与字幕。providers.json 记录非敏感模型配置。token.dpapi 只用于当前 Windows 账户。也支持通过 BAILIAN_TOKEN_PLAN_API_KEY 环境变量提供套餐密钥。
+
+## 开发
+
+运行 `python app.py` 打开桌面窗口。运行 `python app.py --serve --port 8765` 可在本机浏览器中测试同一界面。使用 `--data-dir` 指定独立项目目录。前端使用原生 JavaScript 模块，直接修改 web 目录即可。模型交互逻辑位于 studio/agent.py 和 studio/wan_tool.py。
+
+示例的四张画面位于 web/demo。它们来自内置图像生成工具制作的同一张四格摄影分镜。分镜描述和各镜头提示词也保存在样例项目中。
+
+<details><summary>样例参考图与原始图像生成提示词</summary>
+
+[雨巷街角](web/demo/alley.jpg) · [推门入店](web/demo/door.jpg) · [咖啡萃取](web/demo/espresso.jpg) · [靠窗片刻](web/demo/window.jpg)
+
+```text
+Use case: photorealistic-natural. Asset type: a single full-bleed director's four-frame contact sheet for a small film set at 'Rain Alley Coffee', to be used in a storyboard editor. Exactly 2 equal columns by 2 equal rows of panoramic 16:9 photographs, perfect straight dividing line halfway in both directions, absolutely no gutters/borders/labels/letters/logos/graphics. Full canvas 16:9 landscape, ideally 2048x1152. A coherent quiet contemporary Shanghai side-street cafe, rainy late afternoon, premium independent documentary with Kodak film grain, tactile wood, muted jade shadows and warm pools of amber tungsten light. TOP LEFT hero: seen from across a narrow wet old lane at blue hour, a wide straight-on establishing shot of a tiny walnut-framed glowing amber cafe frontage, left half glazed window with coffee counter, right half inviting wood entrance and small awning, rain-soaked pavement reflects warm interior, foliage at right, visually lush, artful architectural composition, no lettering. TOP RIGHT: close-up from inside the same cafe, a real hand pushing open the honey-colored wooden and glass door, light and rain droplets on glass. BOTTOM LEFT: cinematic tight macro shot of dark espresso pouring in two streams from a brass espresso machine into a small ivory porcelain cup. BOTTOM RIGHT: quiet medium composition of the same steaming ivory cup on a walnut windowsill with rain-streaked glass and out-of-focus green trees, window light and soft warm highlights. Four physically distinct camera setups, natural authentic photography. Every panel fills its entire quadrant.
+```
+
+</details>

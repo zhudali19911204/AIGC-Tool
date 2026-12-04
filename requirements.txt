@@ -1,0 +1,4 @@
+Flask>=3.1,<4
+Pillow>=10.2,<14
+imageio-ffmpeg>=0.6,<1
+pywebview>=6.2,<7; sys_platform == "win32"

@@ -1,0 +1,416 @@
+import argparse
+import hashlib
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+FROZEN = getattr(sys, "frozen", False)
+RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+INSTALL = Path(sys.executable).parent if FROZEN else RESOURCES
+for library in (".runtime/native", ".runtime/python"):
+    if (INSTALL / library).is_dir():
+        sys.path.insert(0, str(INSTALL / library))
+
+if __name__ == "__main__" and "--wan-worker" in sys.argv:
+    from studio.wan_tool import main
+    raise SystemExit(main())
+
+if __name__ == "__main__" and "--image-worker" in sys.argv:
+    from studio.image_tool import main
+    raise SystemExit(main())
+
+from flask import Flask, jsonify, render_template, request, send_file
+from werkzeug.exceptions import HTTPException
+from werkzeug.serving import make_server
+
+from studio import export
+from studio.assets import add_asset, asset_fields, assign_assets, save_reference
+from studio.agent import Agent
+from studio.store import (Problem, Store, edit_project, edit_shot, new_project, new_shot,
+                          shot_by_id, string, uid)
+
+
+def create_app(data_dir):
+    app = Flask(__name__, static_folder=str(RESOURCES / "web"), static_url_path="/ui",
+                template_folder=str(RESOURCES / "web"))
+    store = Store(data_dir, RESOURCES)
+    agent = Agent(store, INSTALL)
+    token = secrets.token_urlsafe(32)
+    app.config.update(MAX_CONTENT_LENGTH=320 * 1024 * 1024)
+    app.extensions["studio"] = (store, agent)
+
+    @app.before_request
+    def local_only():
+        if request.host.partition(":")[0].lower() not in ("localhost", "127.0.0.1"):
+            raise Problem("请从本机工作台访问。", 403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            if not secrets.compare_digest(request.headers.get("X-Studio-Token", ""), token):
+                raise Problem("窗口会话已更新，请刷新工作台。", 403)
+
+    @app.after_request
+    def headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        if request.path == "/" or request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.errorhandler(Problem)
+    def app_error(error):
+        return jsonify(error=str(error)), error.status
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return jsonify(error="文件超过 320 MB。" if error.code == 413 else error.description), error.code
+
+    def body():
+        data = request.get_json()
+        if not isinstance(data, dict):
+            raise Problem("请求需要 JSON 对象。")
+        return data
+
+    @app.get("/")
+    def home():
+        return render_template("index.html", session_token=token)
+
+    @app.get("/media/<path:key>")
+    def media(key):
+        path = store.asset(key)
+        if not path.is_file():
+            raise Problem("找不到该素材文件。", 404)
+        return send_file(path, conditional=True, as_attachment=request.args.get("download") == "1")
+
+    def config():
+        return {"hasKey": bool(agent.key()), "qwen": bool(agent.cli()), "ffmpeg": bool(export.ffmpeg()),
+                "dataDir": str(store.root), "persistentKey": os.name == "nt", **agent.providers()}
+
+    @app.get("/api/settings")
+    def settings():
+        return jsonify(config())
+
+    @app.post("/api/settings")
+    def save_settings():
+        d = body()
+        agent.save_providers({**agent.providers(), **d}, d.get("key"))
+        return jsonify(config())
+
+    def library_record(con, aid):
+        row = con.execute("SELECT * FROM image_assets WHERE id=?", (aid,)).fetchone()
+        if not row:
+            raise Problem("找不到这张资产图。", 404)
+        return dict(row)
+
+    @app.get("/api/assets")
+    def library():
+        with store.db() as con:
+            pending = con.execute("SELECT * FROM jobs WHERE kind='image' AND status IN ('running','paused','error')").fetchall()
+        for job in pending:
+            agent.sync(dict(job))
+        with store.db() as con:
+            return jsonify([dict(r) for r in con.execute("SELECT * FROM image_assets ORDER BY created DESC,rowid DESC")])
+
+    @app.post("/api/assets")
+    def import_asset():
+        fields = asset_fields(request.form)
+        if "file" not in request.files:
+            raise Problem("请选择一张要导入的图片。")
+        aid = uid()
+        file = "media/" + aid + ".jpg"
+        dest = store.asset(file)
+        try:
+            save_reference(request.files["file"].stream, dest)
+            with store.db(write=True) as con:
+                add_asset(con, aid, fields, file, "本地导入")
+                asset = library_record(con, aid)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        return jsonify(asset), 201
+
+    @app.patch("/api/assets/<aid>")
+    def change_asset(aid):
+        data = body()
+        with store.db(write=True) as con:
+            asset = library_record(con, aid)
+            fields = asset_fields({**asset, **data})
+            if "archived" in data and not isinstance(data["archived"], bool):
+                raise Problem("归档状态无效。")
+            con.execute("UPDATE image_assets SET name=?,category=?,prompt=?,archived=? WHERE id=?",
+                        (fields["name"], fields["category"], fields["prompt"], data.get("archived", asset["archived"]), aid))
+            return jsonify(library_record(con, aid))
+
+    @app.delete("/api/assets/<aid>")
+    def delete_asset(aid):
+        with store.db(write=True) as con:
+            asset = library_record(con, aid)
+            used = con.execute("""SELECT json_extract(p.body,'$.name'),json_extract(s.value,'$.title')
+                FROM projects p, json_each(p.body,'$.shots') s, json_each(s.value,'$.assetIds') a
+                WHERE a.value=? LIMIT 1""", (aid,)).fetchone()
+            if used:
+                raise Problem(f"「{used[0]}」的镜头「{used[1]}」仍在使用这张图。可以归档，或解除镜头引用后删除。", 409)
+            con.execute("DELETE FROM image_assets WHERE id=?", (aid,))
+            try:
+                store.asset(asset["file"]).unlink(missing_ok=True)
+            except OSError as exc:
+                raise Problem("图片文件正被占用或无法删除，请稍后再试。", 409) from exc
+        return jsonify(ok=True)
+
+    @app.get("/api/projects")
+    def projects():
+        return jsonify(store.list_projects())
+
+    @app.post("/api/projects")
+    def create_project():
+        with store.db(write=True) as con:
+            return jsonify(store.put(con, new_project(body()))), 201
+
+    @app.get("/api/projects/<pid>")
+    def read_project(pid):
+        return jsonify(store.read(pid))
+
+    @app.patch("/api/projects/<pid>")
+    def change_project(pid):
+        data = body()
+        return jsonify(store.update(pid, lambda p: edit_project(p, data), data.get("revision")))
+
+    @app.post("/api/projects/<pid>/shots")
+    def add_shot(pid):
+        data = body()
+        shot = new_shot(data)
+        return jsonify(store.update(pid, lambda p: p["shots"].append(shot), data.get("revision")))
+
+    @app.put("/api/projects/<pid>/order")
+    def reorder(pid):
+        data = body()
+        def change(p):
+            order = data.get("ids")
+            by_id = {s["id"]: s for s in p["shots"]}
+            if not isinstance(order, list) or len(order) != len(by_id) or set(order) != set(by_id):
+                raise Problem("分镜顺序已发生变化，请刷新。", 409)
+            p["shots"] = [by_id[i] for i in order]
+        return jsonify(store.update(pid, change, data.get("revision")))
+
+    @app.patch("/api/projects/<pid>/shots/<sid>")
+    def change_shot(pid, sid):
+        data = body()
+        def change(p):
+            s = edit_shot(shot_by_id(p, sid), data)
+            if "selected" in data:
+                selected = data["selected"]
+                if selected is not None and selected not in [v["id"] for v in s["takes"]]:
+                    raise Problem("该版本不存在。")
+                s["selected"] = selected
+            if data.get("clearReference"):
+                s["reference"] = None
+            if "assetIds" in data:
+                assign_assets(store, s, data["assetIds"])
+        return jsonify(store.update(pid, change, data.get("revision")))
+
+    @app.delete("/api/projects/<pid>/shots/<sid>")
+    def delete_shot(pid, sid):
+        def change(p):
+            s = shot_by_id(p, sid)
+            if any(j["shot"] == sid and j["status"] in ("running", "ready", "paused") for j in store.jobs(pid)):
+                raise Problem("该镜头还有未结束的任务，请先完成或关闭任务。", 409)
+            p["shots"].remove(s)
+        return jsonify(store.update(pid, change, body().get("revision")))
+
+    @app.post("/api/projects/<pid>/upload")
+    def upload(pid):
+        p = store.read(pid)
+        mode = request.form.get("kind")
+        sid = request.form.get("shot")
+        if mode not in ("reference", "video", "narration") or "file" not in request.files:
+            raise Problem("请选择要导入的素材。")
+        if mode != "narration":
+            shot_by_id(p, sid)
+        file = request.files["file"]
+        suffix = Path(file.filename or "").suffix.lower()
+        aid = uid()
+        if mode == "reference":
+            key = "media/" + aid + ".jpg"
+            save_reference(file.stream, store.asset(key))
+        else:
+            exts = (".mp4",) if mode == "video" else (".wav", ".mp3", ".m4a")
+            if suffix not in exts:
+                raise Problem("请选择 " + " / ".join(exts) + " 文件。")
+            key = "media/" + aid + suffix
+            if mode == "video":
+                if b"ftyp" not in file.stream.read(32):
+                    raise Problem("文件不是有效的 MP4。")
+                file.stream.seek(0)
+            file.save(store.asset(key))
+        def attach(p):
+            if mode == "narration":
+                p["narration"] = key
+                p["narrationName"] = Path(file.filename or "旁白").name
+            elif mode == "reference":
+                shot = shot_by_id(p, sid)
+                if len(shot.get("assetIds", [])) >= 10:
+                    raise Problem("该镜头已使用 10 张资产图，请先移除一张再添加参考图。")
+                shot["reference"] = key
+            else:
+                s = shot_by_id(p, sid)
+                s["takes"].append(dict(id=aid, file=key, source="本地导入"))
+                s["selected"] = aid
+        try:
+            return jsonify(store.update(pid, attach))
+        except Exception:
+            store.asset(key).unlink(missing_ok=True)
+            raise
+
+    @app.post("/api/projects/<pid>/jobs")
+    def start_job(pid):
+        d = body()
+        jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"))
+        return jsonify(id=jid), 201
+
+    @app.get("/api/projects/<pid>/jobs")
+    def jobs(pid):
+        for j in reversed(store.jobs(pid)):
+            agent.sync(j)
+        return jsonify(store.jobs(pid))
+
+    @app.post("/api/jobs/<jid>/resume")
+    def resume(jid):
+        job = store.job(jid)
+        if job["kind"] == "export" or job["status"] in ("ready", "done", "closed"):
+            raise Problem("这个任务不能继续。")
+        agent.launch(jid)
+        return jsonify(ok=True)
+
+    @app.get("/api/jobs/<jid>/chat")
+    def chat(jid):
+        return jsonify(agent.chat(jid))
+
+    @app.post("/api/jobs/<jid>/chat/connect")
+    def connect_chat(jid):
+        agent.launch(jid, prompt=None)
+        return jsonify(agent.chat(jid))
+
+    @app.post("/api/jobs/<jid>/chat/messages")
+    def send_message(jid):
+        text = string(body().get("text"), 20000)
+        if not text:
+            raise Problem("请输入消息。")
+        agent.launch(jid, prompt=text)
+        return jsonify(agent.chat(jid))
+
+    @app.post("/api/jobs/<jid>/chat/decision")
+    def chat_decision(jid):
+        data = body()
+        agent.active_session(jid).decide(data.get("id"), data.get("option"), data.get("answers"))
+        return jsonify(agent.chat(jid))
+
+    @app.post("/api/jobs/<jid>/chat/cancel")
+    def cancel_chat(jid):
+        agent.active_session(jid).cancel()
+        return jsonify(agent.chat(jid))
+
+    @app.post("/api/jobs/<jid>/close")
+    def close_job(jid):
+        j = store.job(jid)
+        if j["kind"] == "export" or j["status"] not in ("paused", "error", "ready"):
+            raise Problem("请先关闭生成会话，或等待任务结束。")
+        store.set_job(jid, "closed", "已关闭")
+        with agent.lock:
+            if jid in agent.sessions:
+                agent.sessions[jid].stop()
+        return jsonify(ok=True)
+
+    @app.post("/api/jobs/<jid>/adopt")
+    def adopt(jid):
+        return jsonify(agent.adopt(jid))
+
+    @app.post("/api/projects/<pid>/export")
+    def export_video(pid):
+        d = body()
+        mode = d.get("mode", "film")
+        with store.db(write=True) as con:
+            p = store.get(con, pid)
+            export.validate(p, mode)
+            scratch = export.pin_preview_assets(store, p) if mode == "preview" else None
+        try:
+            jid = store.add_job(pid, None, "export", "正在准备本地导出")
+            voice = p.get("narration") if d.get("narration") else None
+            threading.Thread(target=export.render,
+                             args=(store, p, jid, mode, bool(d.get("captions")), voice, scratch), daemon=True).start()
+        except Exception:
+            if scratch:
+                scratch.cleanup()
+            raise
+        return jsonify(id=jid), 202
+
+    @app.get("/api/exports/<jid>/<filename>")
+    def output(jid, filename):
+        job = store.job(jid)
+        if job["kind"] != "export" or job["status"] != "done" or filename not in ("film.mp4", "subtitles.srt"):
+            raise Problem("该导出文件尚未就绪。", 404)
+        return send_file(store.root / "exports" / jid / filename, as_attachment=True,
+                         download_name=store.read(job["project"])["name"] + Path(filename).suffix)
+
+    @app.post("/api/exports/<jid>/reveal")
+    def reveal(jid):
+        job = store.job(jid)
+        if job["kind"] != "export" or job["status"] != "done":
+            raise Problem("导出文件尚未就绪。")
+        path = store.root / "exports" / jid
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+        return jsonify(ok=True)
+
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description="映格 · 桌面分镜工作台")
+    parser.add_argument("--serve", action="store_true", help="仅启动本机服务")
+    parser.add_argument("--configure-key", action="store_true", help="从无回显输入配置本机套餐 Key")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--data-dir", type=Path, default=INSTALL / "workspace-data")
+    args = parser.parse_args()
+    app = create_app(args.data_dir)
+    if args.configure_key:
+        from getpass import getpass
+        agent = app.extensions["studio"][1]
+        agent.save_key(getpass("Token Plan API key (hidden): "))
+        print("Token Plan configuration saved.", flush=True)
+        return
+    server = make_server("127.0.0.1", args.port, app, threaded=True)
+    url = f"http://127.0.0.1:{server.server_port}"
+    if args.serve:
+        print(url, flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            app.extensions["studio"][1].shutdown()
+        return
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        try:
+            import webview
+            webview.settings["ALLOW_DOWNLOADS"] = True
+            webview.create_window("映格 · 分镜工作台", url, width=1510, height=940,
+                                  min_size=(980, 650), background_color="#111316")
+            webview.start(gui="edgechromium" if os.name == "nt" else None)
+        except (ImportError, RuntimeError, OSError):
+            edge = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe"
+            if not edge.is_file():
+                raise RuntimeError("请运行 setup.cmd 安装桌面窗口组件。")
+            profile = args.data_dir / ("edge-" + hashlib.sha256(str(args.data_dir.resolve()).encode()).hexdigest()[:8])
+            subprocess.run([str(edge), "--app="+url, "--user-data-dir="+str(profile.resolve()),
+                            "--window-size=1510,940", "--no-first-run"], check=True)
+    finally:
+        app.extensions["studio"][1].shutdown()
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

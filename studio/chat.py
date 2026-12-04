@@ -1,0 +1,329 @@
+"""A task's interactive Qwen Code session over ACP stdio."""
+import copy
+import json
+import re
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from .store import Problem
+from .vision import prompt_attachments
+from .wan_tool import atomic_json
+
+
+def transcript(folder):
+    path = folder / "conversation.json"
+    if path.is_file():
+        return json.loads(path.read_text("utf-8"))
+    return {"session": None, "messages": []}
+
+
+def content_text(content):
+    if isinstance(content, list):
+        return "\n".join(filter(None, (content_text(item) for item in content)))
+    if not isinstance(content, dict):
+        return ""
+    if content.get("type") == "diff":
+        return str(content.get("path", "")) + "\n" + str(content.get("newText", ""))
+    if content.get("type") == "content":
+        return content_text(content.get("content"))
+    return content.get("text", "") if content.get("type") == "text" else ""
+
+
+class Conversation:
+    def __init__(self, folder, proc, secret, initial, find_previous, on_close=None, shot_prompt=False):
+        self.folder, self.proc, self.secret = folder, proc, secret
+        saved = transcript(folder)
+        self.session, self.messages = saved["session"], saved["messages"]
+        self.initial, self.find_previous = initial, find_previous
+        self.shot_prompt = shot_prompt
+        self.can_send_images = self.sent_visual_context = False
+        self.on_close = on_close
+        self.lock = threading.RLock()
+        self.phase = "starting"
+        self.pending = {}
+        self.requests = {}
+        self.serial = 0
+        self.skip_replay = False
+        self.version = 0
+        self.last_save = 0
+        self.stderr = deque(maxlen=4)
+        self.failure = ""
+        self.idle_timer = None
+        self.startup_timer = None
+
+    def start(self):
+        threading.Thread(target=self._drain_errors, daemon=True).start()
+        threading.Thread(target=self._read, daemon=True).start()
+        with self.lock:
+            self.startup_timer = threading.Timer(60, self._startup_timeout)
+            self.startup_timer.daemon = True
+            self.startup_timer.start()
+            self._request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+                          "clientInfo": {"name": "yingge", "title": "映格分镜工作台", "version": "1"}})
+
+    def _clean(self, value):
+        value = str(value)
+        if self.secret:
+            value = value.replace(self.secret, "[已隐藏]")
+        return re.sub(r"sk-sp-[A-Za-z0-9_-]+", "[已隐藏]", value)
+
+    def _startup_timeout(self):
+        with self.lock:
+            if self.phase == "starting":
+                self.failure = "连接创作对话超时，可以重新连接。"
+                self._add("system", self.failure)
+                self.stop()
+
+    def _drain_errors(self):
+        with self.proc.stderr as stream:
+            for line in stream:
+                self.stderr.append(self._clean(line.strip())[:350])
+
+    def _write(self, packet):
+        try:
+            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", **packet}, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise Problem("会话连接已关闭，可以重新连接。", 409) from exc
+
+    def _request(self, method, params):
+        self.serial += 1
+        self.requests[self.serial] = method
+        self._write({"id": self.serial, "method": method, "params": params})
+
+    def _changed(self, save=False):
+        self.version += 1
+        if save or time.monotonic() - self.last_save >= 1:
+            atomic_json(self.folder / "conversation.json", {"session": self.session, "messages": self.messages})
+            self.last_save = time.monotonic()
+
+    def _add(self, role, text, chunk=False):
+        if not text:
+            return
+        text = self._clean(text)
+        if chunk and self.messages and self.messages[-1]["role"] == role:
+            self.messages[-1]["text"] += text
+        else:
+            self.messages.append({"role": role, "text": text})
+        self._changed()
+
+    def _update(self, event):
+        kind = event.get("sessionUpdate")
+        if self.skip_replay:
+            return
+        if kind in ("agent_message_chunk", "user_message_chunk"):
+            role = "assistant" if kind == "agent_message_chunk" else "user"
+            self._add(role, content_text(event.get("content")), chunk=True)
+        elif kind in ("tool_call", "tool_call_update"):
+            call = event.get("toolCallId")
+            item = next((m for m in reversed(self.messages) if m.get("call") == call), None)
+            if not item:
+                item = {"role": "tool", "call": call, "text": "", "title": "工具操作"}
+                self.messages.append(item)
+            if event.get("title"):
+                item["title"] = self._clean(event["title"])
+            if event.get("status"):
+                item["status"] = event["status"]
+            detail = content_text(event.get("content"))
+            if detail:
+                item["text"] = self._clean(detail)
+            self._changed()
+
+    def _receive(self, message):
+        method = message.get("method")
+        params = message.get("params") or {}
+        ident = message.get("id")
+        if method == "session/update":
+            self._update(params["update"])
+        elif method == "session/request_permission":
+            tool = params["toolCall"]
+            details = content_text(tool.get("content"))
+            raw = tool.get("rawInput")
+            if isinstance(raw, dict) and raw:
+                details = "\n".join(filter(None, (json.dumps(raw, ensure_ascii=False), details)))
+            self.pending[str(ident)] = {
+                "id": ident, "title": self._clean(tool.get("title") or "工具操作"),
+                "text": self._clean(details), "options": params["options"],
+                "questions": (tool.get("_meta") or {}).get("qwenQuestions", [])}
+            self._changed(True)
+        elif method and ident is not None:
+            self._write({"id": ident, "error": {"code": -32601, "message": "Method not supported"}})
+        elif method == "$/cancel_request":
+            item = self.pending.pop(str(params.get("requestId", params.get("id"))), None)
+            if item:
+                self._write({"id": item["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+            self._changed()
+        elif method is None and ident in self.requests:
+            self._response(self.requests.pop(ident), message)
+
+    def _response(self, method, message):
+        result = message.get("result") or {}
+        error = message.get("error")
+        if error:
+            detail = self._clean(error.get("message", "会话请求失败"))
+            if method == "session/prompt":
+                self.failure = detail
+                self._add("system", detail)
+                self._idle()
+                return
+            if method != "session/list":
+                raise Problem(detail)
+        cwd = {"cwd": str(self.folder), "mcpServers": []}
+        if method == "initialize":
+            self.can_send_images = bool(result.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"))
+            if self.session:
+                self.skip_replay = bool(self.messages)
+                self._request("session/load", {**cwd, "sessionId": self.session})
+            elif self.find_previous:
+                self._request("session/list", {"cwd": str(self.folder)})
+            else:
+                self._request("session/new", cwd)
+        elif method == "session/list":
+            matches = [s for s in result.get("sessions", []) if s.get("cwd") and Path(s["cwd"]) == self.folder]
+            if matches:
+                self.session = max(matches, key=lambda s: s.get("updatedAt", ""))["sessionId"]
+                self._request("session/load", {**cwd, "sessionId": self.session})
+            else:
+                self._request("session/new", cwd)
+        elif method in ("session/new", "session/load"):
+            self.session = result.get("sessionId") or self.session
+            self.skip_replay = False
+            self._idle()
+            if self.initial:
+                initial, self.initial = self.initial, None
+                try:
+                    self.send(initial)
+                except Problem as exc:
+                    self.failure = str(exc)
+                    self._add("system", self.failure)
+        elif method == "session/prompt":
+            if result.get("stopReason") == "cancelled":
+                self._add("system", "已停止本轮回复。")
+            self._idle()
+
+    def _idle(self):
+        if self.startup_timer:
+            self.startup_timer.cancel()
+        self.phase = "idle"
+        self.pending.clear()
+        self._changed(True)
+        self.idle_timer = threading.Timer(300, self._release_idle)
+        self.idle_timer.daemon = True
+        self.idle_timer.start()
+
+    def _release_idle(self):
+        with self.lock:
+            if self.phase == "idle":
+                self.stop()
+
+    def _read(self):
+        try:
+            with self.proc.stdout as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        packet = json.loads(line)
+                    except ValueError:
+                        continue
+                    with self.lock:
+                        self._receive(packet)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.failure = self._clean(exc)[:600]
+        finally:
+            with self.lock:
+                if self.phase not in ("idle", "offline"):
+                    self.failure = self.failure or next((s for s in reversed(self.stderr) if s), "会话连接已中断，可以继续。")
+                    self._add("system", self.failure)
+                self.stop()
+
+    def send(self, text):
+        with self.lock:
+            if self.phase != "idle":
+                raise Problem("请等待本轮回复，或先停止本轮。", 409)
+            blocks = [{"type": "text", "text": text}]
+            add_context = self.shot_prompt and (text == "/studio-task" or not self.sent_visual_context)
+            if add_context:
+                blocks.extend(prompt_attachments(self.folder, self.can_send_images))
+            self._request("session/prompt", {"sessionId": self.session, "prompt": blocks})
+            if self.idle_timer:
+                self.idle_timer.cancel()
+            self.failure = ""
+            if add_context:
+                self.sent_visual_context = True
+            self.phase = "responding"
+            if add_context and text == "/studio-task":
+                count = sum(p["type"] == "image" for p in blocks)
+                text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
+            self._add("user", text)
+            self._changed(True)
+
+    def decide(self, ident, option, answers):
+        with self.lock:
+            item = self.pending.get(str(ident))
+            choice = next((o for o in item["options"] if o["optionId"] == option), None) if item else None
+            if not choice:
+                raise Problem("这项确认已经结束，请查看最新对话。", 409)
+            result = {"outcome": {"outcome": "selected", "optionId": option}}
+            if item["questions"] and choice["kind"].startswith("allow"):
+                indices = {str(i) for i in range(len(item["questions"]))}
+                if (not isinstance(answers, dict) or set(answers) != indices or
+                        any(not isinstance(v, str) or not v.strip() or len(v) > 12000 for v in answers.values())):
+                    raise Problem("请先填写回答。")
+                result["answers"] = answers
+            self._write({"id": item["id"], "result": result})
+            self.pending.pop(str(ident))
+            lines = [item["title"] + " · " + choice["name"]]
+            if result.get("answers"):
+                for i, question in enumerate(item["questions"]):
+                    lines.extend((question.get("question", ""), answers[str(i)]))
+            self._add("action", "\n".join(lines))
+            self._changed(True)
+
+    def cancel(self):
+        with self.lock:
+            if self.phase != "responding":
+                return
+            self._write({"method": "session/cancel", "params": {"sessionId": self.session}})
+            for item in self.pending.values():
+                self._write({"id": item["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+            self.pending.clear()
+            self.phase = "stopping"
+            self._changed(True)
+
+    def snapshot(self):
+        with self.lock:
+            return {"messages": copy.deepcopy(self.messages), "permissions": copy.deepcopy(list(self.pending.values())),
+                    "phase": self.phase, "version": self.version, "failure": self.failure}
+
+    def stop(self):
+        with self.lock:
+            if self.phase == "offline":
+                return
+            if self.phase == "responding" and self.proc.poll() is None:
+                try:
+                    self.cancel()
+                except Problem:
+                    pass
+            self.phase = "offline"
+            self.pending.clear()
+            if self.idle_timer:
+                self.idle_timer.cancel()
+            if self.startup_timer:
+                self.startup_timer.cancel()
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            finally:
+                self._changed(True)
+                if self.on_close:
+                    self.on_close()

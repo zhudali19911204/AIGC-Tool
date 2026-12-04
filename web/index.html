@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="studio-session" content="{{ session_token }}">
+  <meta name="color-scheme" content="dark">
+  <title>映格 · 分镜工作台</title>
+  <link rel="icon" href="/ui/app.ico">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><span class="brand-icon" data-icon="clap"></span><div><strong>映格</strong><small>分镜工作台</small></div></div>
+    <button class="new-project" data-do="new-project"><i data-icon="plus"></i>新建项目</button>
+    <div class="rail-label">工作空间</div>
+    <nav id="nav">
+      <button data-do="nav" data-page="board"><i data-icon="board"></i>分镜工作台</button>
+      <button data-do="nav" data-page="brief"><i data-icon="script"></i>剧本与简报</button>
+      <button data-do="nav" data-page="assets"><i data-icon="layers"></i>资产库</button>
+      <button data-do="nav" data-page="jobs"><i data-icon="queue"></i>任务与导出<span id="job-count"></span></button>
+    </nav>
+    <div class="rail-label project-label">项目列表</div>
+    <div id="projects" class="projects"></div>
+    <div class="rail-foot"><button data-do="settings"><i data-icon="sliders"></i><span>套餐设置<small>百炼 Token Plan</small></span><b id="key-dot" class="dot"></b></button></div>
+  </aside>
+  <main>
+    <div class="crumbbar"><span class="crumb"><i data-icon="folder"></i>本地项目<span>/</span><b id="crumb-title">工作台</b></span><span class="save-status" id="save-status" role="status"></span></div>
+    <div class="project-head"><div><h1 id="project-name">分镜工作台</h1><div id="project-meta" class="meta"></div></div><div class="head-actions"><button class="button light" data-do="brief"><i data-icon="pencil"></i>创作简报</button><button class="button accent" data-do="export"><i data-icon="export"></i>导出视频</button></div></div>
+    <section id="board-view">
+      <div class="studio-grid">
+        <div class="left-stack">
+          <section class="panel monitor"><header class="panel-head"><h2><i data-icon="monitor"></i>镜头预览</h2><span class="mono" id="monitor-format"></span></header>
+            <div class="stage-wrap" id="stage-wrap"><div id="stage" class="stage"></div></div>
+            <div class="transport"><button class="icon play" data-do="play" title="播放或暂停" aria-label="播放或暂停"><i data-icon="play"></i></button><span id="time" class="time"></span><input type="range" id="scrub" min="0" max="1" step="0.01" value="0" aria-label="预览进度"><button class="icon" data-do="mute" title="声音" aria-label="声音"><i data-icon="volume"></i></button><button class="icon" data-do="full" title="全屏预览" aria-label="全屏预览"><i data-icon="full"></i></button></div>
+          </section>
+          <section class="panel timeline"><header class="panel-head"><h2><i data-icon="film"></i>分镜序列 <small id="shot-count"></small></h2><button class="text-btn" data-do="add"><i data-icon="plus"></i>添加镜头</button></header><div id="strip" class="strip"></div></section>
+        </div>
+        <section class="panel inspector"><header class="panel-head"><h2><i data-icon="sliders"></i>镜头详情</h2><span class="mono" id="inspector-no"></span></header><div id="inspector"></div></section>
+      </div>
+    </section>
+    <section id="brief-view" class="wide-view" hidden></section>
+    <section id="assets-view" class="wide-view" hidden>
+      <div class="library-bar"><div class="tabs library-types" aria-label="资产分类">
+        <button type="button" data-do="asset-filter" data-category="">全部</button>
+        <button type="button" data-do="asset-filter" data-category="character">人物</button>
+        <button type="button" data-do="asset-filter" data-category="scene">场景</button>
+      </div><div class="form-actions"><button class="button light" data-do="asset-upload"><i data-icon="plus"></i>导入图片</button><button class="button accent" data-do="asset-generate"><i data-icon="spark"></i>生成资产图</button></div></div>
+      <div class="library-search"><input id="library-search" type="search" aria-label="搜索资产" placeholder="搜索名称或描述"><select id="library-scope" aria-label="资产状态"><option value="active">资产库</option><option value="archived">已归档</option></select></div>
+      <div id="asset-grid" class="asset-grid"></div>
+    </section>
+    <section id="jobs-view" class="wide-view" hidden></section>
+    <section id="chat-view" class="wide-view" hidden>
+      <div class="panel chat-panel">
+        <header class="chat-head"><div><button class="text-btn" data-do="nav" data-page="jobs"><i data-icon="left"></i>任务与导出</button><h2 id="chat-title">创作对话</h2></div><span class="status-pill" id="chat-state" role="status"></span></header>
+        <div class="chat-stream" id="chat-stream" role="log" aria-label="对话记录"></div>
+        <div id="chat-permissions"></div>
+        <div id="chat-result" class="chat-result" hidden></div>
+        <form id="chat-form" class="chat-composer"><textarea id="chat-input" aria-label="对话消息" rows="2" maxlength="20000" placeholder="输入你的要求或补充说明…"></textarea><div class="form-actions"><button type="button" id="chat-stop" class="button light" hidden>停止回复</button><button class="button accent" id="chat-send" type="submit">发送</button></div></form>
+      </div>
+    </section>
+    <section id="settings-view" class="wide-view" hidden></section>
+  </main>
+  <dialog id="dialog"><div id="dialog-body"></div></dialog>
+  <div id="toast" class="toast" role="status"></div>
+  <noscript>请启用 JavaScript 以打开工作台。</noscript>
+</body>
+</html>
