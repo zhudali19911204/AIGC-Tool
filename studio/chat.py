@@ -11,7 +11,7 @@ from pathlib import Path
 from queue import SimpleQueue
 
 from .store import Problem
-from .vision import prompt_attachments
+from .vision import pending_part, prompt_attachments, visual_turns
 from .wan_tool import atomic_json
 
 
@@ -45,6 +45,9 @@ class Conversation:
         self.initial, self.find_previous = initial, find_previous
         self.shot_prompt = shot_prompt
         self.can_send_images = self.sent_visual_context = False
+        self.visual_queue = []
+        self.quick_job = False
+        self.sent_part = None
         self.on_close = on_close
         self.lock = threading.RLock()
         self.phase = "starting"
@@ -231,6 +234,8 @@ class Conversation:
                 return
             if method == "session/prompt":
                 self.failure = detail
+                self.visual_queue.clear()
+                self.sent_visual_context = False
                 self._add("system", detail)
                 self._idle()
                 return
@@ -264,9 +269,23 @@ class Conversation:
                     self.failure = str(exc)
                     self._add("system", self.failure)
         elif method == "session/prompt":
-            if result.get("stopReason") == "cancelled":
+            reason = result.get("stopReason", "end_turn")
+            if reason == "cancelled":
                 self._add("system", "已停止本轮回复。")
             self._idle()
+            if reason != "end_turn":
+                self.visual_queue.clear()
+                self.sent_visual_context = False
+            elif self.visual_queue:
+                self._send_blocks(self.visual_queue.pop(0))
+            elif self.quick_job:
+                stage = pending_part(self.folder)
+                if stage and stage != self.sent_part:
+                    try:
+                        self.send("/studio-task")
+                    except (Problem, OSError, ValueError) as exc:
+                        self.failure = str(exc)
+                        self._add("system", self.failure)
 
     def _idle(self):
         if self.startup_timer:
@@ -304,25 +323,42 @@ class Conversation:
                     self._add("system", self.failure)
                 self.stop()
 
+    def _send_blocks(self, blocks):
+        self._request("session/prompt", {"sessionId": self.session, "prompt": blocks})
+        if self.idle_timer:
+            self.idle_timer.cancel()
+        self.failure = ""
+        self.phase = "responding"
+
     def send(self, text):
         with self.lock:
             if self.phase != "idle":
                 raise Problem("请等待本轮回复，或先停止本轮。", 409)
             blocks = [{"type": "text", "text": text}]
-            add_context = self.shot_prompt and (text == "/studio-task" or not self.sent_visual_context)
+            stage = pending_part(self.folder) if self.quick_job else None
+            add_context = self.shot_prompt and (text == "/studio-task" or not self.sent_visual_context or stage != self.sent_part)
             if add_context:
-                blocks.extend(prompt_attachments(self.folder, self.can_send_images))
-            self._request("session/prompt", {"sessionId": self.session, "prompt": blocks})
-            if self.idle_timer:
-                self.idle_timer.cancel()
-            self.failure = ""
+                manifest = self.folder / "input.json"
+                data = json.loads(manifest.read_text("utf-8-sig"))
+                self.quick_job = data.get("kind") == "quick"
+                stage = pending_part(self.folder) if self.quick_job else None
+                turns = visual_turns(text, prompt_attachments(self.folder, self.can_send_images, stage or manifest))
+                count = sum(b["type"] == "image" for turn in turns for b in turn)
+                blocks, self.visual_queue = turns[0], turns[1:]
+                self.sent_part = stage
+            self._send_blocks(blocks)
             if add_context:
                 self.sent_visual_context = True
-            self.phase = "responding"
             if add_context and text == "/studio-task":
-                count = sum(p["type"] == "image" for p in blocks)
-                if json.loads((self.folder / "input.json").read_text("utf-8-sig")).get("kind") == "quick":
+                if stage:
+                    text = f"根据前段实际视频续写第 {int(stage.parent.name[5:])} 段提示词"
+                elif self.quick_job:
                     text = f"生成完整视频 · 已附 {count} 张人物与场景素材"
+                elif data.get("kind") == "board":
+                    text = f"生成剧本与分镜 · 已附 {count} 张资产图"
+                elif data.get("previousShots"):
+                    shots = data["previousShots"]
+                    text = f"参考前 {len(shots)} 镜 · {sum(bool(s.get('file')) for s in shots)} 个视频版本 · " + ("生成此镜头" if data.get("kind") == "video" else "生成提示词")
                 else:
                     text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
             self._add("user", text)

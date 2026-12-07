@@ -35,12 +35,10 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
 
   function controls() {
     const time = Number(form.elements.target.value);
-    const parts = Math.ceil(time / 30), base = Math.floor(time / parts);
-    let shots = 0;
-    if (Number.isInteger(time) && time >= 2 && time <= 600) {
-      for (let i=0; i<parts; i++) shots += Math.max(1, Math.floor((base + (i < time % parts ? 1 : 0) + 2) / 5));
-    }
-    $("#quick-estimate").textContent = shots ? `约 ${shots} 个镜头 · ${parts} 段万相视频 · 完成后自动合成 MP4` : "请选择 2 至 600 秒的整数时长。";
+    const valid = Number.isInteger(time) && time >= 2 && time <= 600;
+    const shots = Math.max(1, Math.floor((time + 2) / 5));
+    $("#quick-estimate").textContent = draft.job ? "打开本次制作可查看镜头进度。" : valid
+      ? `${shots} 个镜头 · ${shots} 次万相视频生成 · 逐镜衔接后合成 MP4` : "请选择 2 至 600 秒的整数时长。";
     $("#quick-count").textContent = `已选 ${draft.assetIds.length} / 10 张`;
     $("#quick-start-label").textContent = draft.job ? "打开本次制作" : "一键生成完整视频";
     $('[data-do="quick-again"]').hidden = !draft.job;

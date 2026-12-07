@@ -7,9 +7,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import history
+
 
 RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
 QUALITIES = ("480P", "720P", "1080P")
+BRIEF_FIELDS = ("name", "brief", "style", "target", "ratio", "quality")
 
 
 class Problem(ValueError):
@@ -20,6 +23,10 @@ class Problem(ValueError):
 
 def uid():
     return uuid.uuid4().hex
+
+
+def quick_shot_id(run_id, index):
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"yingge/{run_id}/shot/{index}").hex
 
 
 def now():
@@ -102,8 +109,28 @@ def edit_project(p, fields):
 
 def new_project(fields):
     p = dict(id=uid(), name="未命名项目", brief="", style="", ratio="16:9",
-             quality="720P", target=20, shots=[], script="", roughs=[], revision=0)
+             quality="720P", target=20, briefAssetIds=[], shots=[], script="", roughs=[], revision=0)
     return edit_project(p, fields)
+
+
+def selected_assets(con, ids, retained=()):
+    if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
+        raise Problem("请选择有效的资产图，每张只需添加一次。")
+    if len(ids) > 10:
+        raise Problem("人物和场景合计最多可选 10 张资产图。")
+    rows = {r["id"]: dict(r) for r in con.execute(
+        "SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
+    if any(i not in rows or (rows[i]["archived"] and i not in retained) for i in ids):
+        raise Problem("选中的资产图已被移除或归档，请重新选择。", 409)
+    return [rows[i] for i in ids]
+
+
+def edit_brief(con, project, fields):
+    if "briefAssetIds" in fields:
+        rows = selected_assets(con, fields["briefAssetIds"], project.get("briefAssetIds", []))
+        project["briefAssetIds"] = [r["id"] for r in rows]
+        project["shotAssets"] = {**project.get("shotAssets", {}), **{r["id"]: r for r in rows}}
+    return edit_project(project, fields)
 
 
 def shot_by_id(project, sid):
@@ -160,14 +187,19 @@ class Store:
             con.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated TEXT NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS quick_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, job TEXT NOT NULL UNIQUE)")
             con.execute("CREATE TABLE IF NOT EXISTS retained_exports (id TEXT PRIMARY KEY, project TEXT NOT NULL)")
+            con.execute(history.ARCHIVE_SCHEMA)
             con.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, shot TEXT, kind TEXT NOT NULL,
-                status TEXT NOT NULL, message TEXT NOT NULL, created TEXT NOT NULL, result TEXT, owner INTEGER, chat_owner INTEGER)""")
+                status TEXT NOT NULL, message TEXT NOT NULL, created TEXT NOT NULL, result TEXT,
+                owner INTEGER, chat_owner INTEGER, brief_assets TEXT)""")
             columns = {row["name"] for row in con.execute("PRAGMA table_info(jobs)")}
             if "owner" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN owner INTEGER")
             if "chat_owner" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN chat_owner INTEGER")
+            if "brief_assets" not in columns:
+                con.execute("ALTER TABLE jobs ADD COLUMN brief_assets TEXT")
+            history.link_older_boards(con, self.root)
             if first_workspace:
                 self.put(con, sample())
             active = con.execute("SELECT id,owner FROM jobs WHERE kind='export' AND status='running'").fetchall()
@@ -187,18 +219,22 @@ class Store:
         finally:
             con.close()
 
-    def get(self, con, pid):
+    def get(self, con, pid, expected=None):
         row = con.execute("SELECT body FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:
             raise Problem("找不到这个项目。", 404)
-        return self.with_shot_assets(con, json.loads(row[0]))
+        project = json.loads(row[0])
+        if expected is not None and project["revision"] != expected:
+            raise Problem("项目已在另一窗口更新，请刷新后再保存。", 409)
+        return self.with_shot_assets(con, project)
 
     @staticmethod
     def with_shot_assets(con, project):
         ids = {aid for shot in project["shots"] for aid in shot.setdefault("assetIds", [])}
+        ids.update(project.setdefault("briefAssetIds", []))
         project["shotAssets"] = {}
         if ids:
-            # Read only referenced records, including archived images pinned to a shot.
+            # Saved briefs and shots keep their images when a library asset is archived.
             rows = con.execute("SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))",
                                (json.dumps(sorted(ids)),))
             project["shotAssets"] = {r["id"]: dict(r) for r in rows}
@@ -214,11 +250,30 @@ class Store:
 
     def update(self, pid, fn, expected=None):
         with self.db(write=True) as con:
-            p = self.get(con, pid)
-            if expected is not None and p["revision"] != expected:
-                raise Problem("项目已在另一窗口更新，请刷新后再保存。", 409)
+            p = self.get(con, pid, expected)
             fn(p)
             return self.put(con, p)
+
+    def delete_shots(self, pid, ids, expected=None):
+        if not isinstance(ids, list) or not ids or any(not isinstance(sid, str) or not sid for sid in ids):
+            raise Problem("请选择要删除的镜头。")
+        selected = set(ids)
+        if len(selected) != len(ids):
+            raise Problem("同一个镜头只能选择一次。")
+        with self.db(write=True) as con:
+            project = self.get(con, pid, expected)
+            shots = project["shots"]
+            if selected.difference(s["id"] for s in shots):
+                raise Problem("所选镜头已不存在，请刷新分镜序列。", 404)
+            rows = con.execute("""SELECT DISTINCT shot FROM jobs WHERE project=?
+                               AND status IN ('running','ready','paused')
+                               AND shot IN (SELECT value FROM json_each(?))""", (pid, json.dumps(ids)))
+            blocked = {row["shot"] for row in rows}
+            if blocked:
+                names = "、".join(f"{i:02d} {s['title']}" for i, s in enumerate(shots, 1) if s["id"] in blocked)
+                raise Problem(f"镜头「{names}」还有未结束的任务，请先完成或关闭任务。", 409)
+            project["shots"] = [s for s in shots if s["id"] not in selected]
+            return self.put(con, project)
 
     def read(self, pid):
         with self.db() as con:
@@ -230,9 +285,11 @@ class Store:
         return [dict(id=p["id"], name=p["name"], count=len(p["shots"]), ratio=p["ratio"],
                      duration=sum(s["duration"] for s in p["shots"]), revision=p["revision"], updated=p["updated"]) for p in docs]
 
-    def delete_projects(self, selected, session_phases):
+    def delete_projects(self, selected, session_phases, delete_history=False):
         if not isinstance(selected, list) or not selected:
             raise Problem("请选择要删除的项目。")
+        if not isinstance(delete_history, bool):
+            raise Problem("请选择是否同时删除任务历史。")
         versions = {}
         for item in selected:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
@@ -241,14 +298,17 @@ class Store:
             if revision is not None and (type(revision) is not int or revision < 0):
                 raise Problem("项目版本无效。")
             versions[item["id"]] = revision
-        ids = (json.dumps(list(versions)),)
         with self.db(write=True) as con:
-            names = {}
-            for row in con.execute("SELECT id,body FROM projects WHERE id IN (SELECT value FROM json_each(?))", ids):
+            projects = {}
+            for row in con.execute("SELECT id,body FROM projects WHERE id IN (SELECT value FROM json_each(?))",
+                                   (json.dumps(list(versions)),)):
                 p = json.loads(row["body"])
                 if versions[p["id"]] not in (None, p["revision"]):
                     raise Problem(f"「{p['name']}」刚刚有更新，请重新核对后删除。", 409)
-                names[p["id"]] = p["name"]
+                projects[p["id"]] = p
+            if not projects:
+                return []
+            ids = (json.dumps(list(projects)),)
             jobs = con.execute("SELECT * FROM jobs WHERE project IN (SELECT value FROM json_each(?))", ids).fetchall()
             for job in jobs:
                 phase = session_phases.get(job["id"])
@@ -257,11 +317,16 @@ class Store:
                 else:
                     busy = process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"]))
                 if busy:
-                    raise Problem(f"「{names.get(job['project'], '所选项目')}」还有运行中的任务或会话。请等待任务结束，或先在创作对话中停止回复。", 409)
+                    raise Problem(f"「{projects[job['project']]['name']}」还有运行中的任务或会话。请等待任务结束，或先在创作对话中停止回复。", 409)
+            if delete_history:
+                con.execute("DELETE FROM job_archive WHERE json_extract(entry,'$.project') IN (SELECT value FROM json_each(?))", ids)
+            else:
+                for job in jobs:
+                    history.archive(con, history.entry_for(job, projects[job["project"]], self.root))
             con.execute("DELETE FROM jobs WHERE project IN (SELECT value FROM json_each(?))", ids)
             con.execute("DELETE FROM retained_exports WHERE project IN (SELECT value FROM json_each(?))", ids)
             con.execute("""UPDATE jobs SET result=json_set(result,'$.project',NULL)
-                           WHERE kind='quick' AND status='done' AND json_valid(result)
+                           WHERE kind IN ('quick','board') AND status='done' AND json_valid(result)
                            AND json_extract(result,'$.project') IN (SELECT value FROM json_each(?))""", ids)
             con.execute("DELETE FROM projects WHERE id IN (SELECT value FROM json_each(?))", ids)
             return [j["id"] for j in jobs]
@@ -277,6 +342,17 @@ class Store:
                 raise Problem("找不到这个项目。", 404)
             return [dict(r) for r in con.execute("SELECT * FROM jobs WHERE project=? ORDER BY created DESC, rowid DESC", (pid,))]
 
+    def history(self):
+        with self.db() as con:
+            return history.list_entries(con, self.root)
+
+    def archived_job(self, jid):
+        with self.db() as con:
+            row = con.execute("SELECT entry FROM job_archive WHERE id=?", (jid,)).fetchone()
+            if row is None:
+                raise Problem("这条历史记录已移除。", 404)
+            return json.loads(row[0])
+
     def job(self, jid):
         with self.db() as con:
             row = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -284,12 +360,19 @@ class Store:
                 raise Problem("任务不存在。", 404)
             return dict(row)
 
-    def add_job(self, pid, sid, kind, message):
+    def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None):
         jid = uid()
         with self.db(write=True) as con:
-            self.get(con, pid)
-            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner) VALUES(?,?,?,?,?,?,?,?)",
-                        (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind == "export" else None))
+            project = self.get(con, pid, expected)
+            if sid is not None:
+                shot_by_id(project, sid)
+            if brief_assets:
+                selected_assets(con, brief_assets, project["briefAssetIds"])
+            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind == "export" else None,
+                         json.dumps(brief_assets) if brief_assets else None))
+            if prepared is not None:
+                prepared.rename(self.root / "runs" / jid)
         return jid
 
     def delete_job(self, jid):
@@ -298,12 +381,17 @@ class Store:
                            SELECT id, project FROM jobs
                            WHERE id=? AND kind IN ('export','quick') AND status='done'""", (jid,))
             con.execute("DELETE FROM jobs WHERE id=?", (jid,))
+            con.execute("DELETE FROM job_archive WHERE id=?", (jid,))
 
     def export_project(self, jid):
         with self.db() as con:
             row = con.execute("""SELECT project FROM jobs WHERE id=? AND kind IN ('export','quick') AND status='done'
                                  UNION ALL SELECT project FROM retained_exports WHERE id=?""", (jid, jid)).fetchone()
             if not row:
+                archive = con.execute("""SELECT json_extract(entry,'$.projectName') FROM job_archive WHERE id=?
+                    AND json_extract(entry,'$.status')='done' AND json_extract(entry,'$.kind') IN ('export','quick')""", (jid,)).fetchone()
+                if archive:
+                    return {"name": archive[0]}
                 raise Problem("该导出文件尚未就绪。", 404)
             return self.get(con, row["project"])
 

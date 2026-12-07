@@ -7,9 +7,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import export, wan_tool
-from .assets import CATEGORIES
-from .store import Problem, QUALITIES, RATIOS, new_project, new_shot, pick, seconds, string
+from . import continuity, export, wan_tool
+from .assets import describe_assets, shot_image_ids
+from .store import Problem, QUALITIES, RATIOS, new_project, new_shot, pick, quick_shot_id, seconds, selected_assets, string
 
 
 def read(path):
@@ -38,18 +38,14 @@ def divide(total, count):
 
 def inputs(con, spec):
     ids = spec["assetIds"]
-    rows = {r["id"]: r for r in con.execute(
-        "SELECT * FROM image_assets WHERE archived=0 AND id IN (SELECT value FROM json_each(?))",
-        (json.dumps(ids),))}
-    if any(i not in rows for i in ids):
-        raise Problem("选中的素材已被归档或移除，请重新选择。", 409)
-    assets = [dict(id=i, number=n, name=rows[i]["name"], category=CATEGORIES[rows[i]["category"]],
-                   description=rows[i]["prompt"]) for n, i in enumerate(ids, 1)]
-    segments = [divide(t, max(1, (t + 2) // 5)) for t in divide(spec["target"], (spec["target"] + 29) // 30)]
+    rows = selected_assets(con, ids)
+    assets = describe_assets(rows)
+    total = spec["target"]
+    segments = [[duration] for duration in divide(total, max(1, (total + 2) // 5))]
     name = spec["name"] or (spec["brief"][:24] if spec["brief"] else assets[0]["name"][:36] + " · 短片")
-    return ({**spec, "name": name, "kind": "quick", "assets": assets, "segments": segments, "has_reference": True,
+    return ({**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segments": segments, "has_reference": True,
              "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]},
-            [rows[i]["file"] for i in ids])
+            [r["file"] for r in rows])
 
 
 INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」发起的交互创作。读取 input.json，观察本条消息附上的人物和场景图片。
@@ -61,6 +57,10 @@ images 是该镜使用的素材编号（从 1 开始）。给每镜选合适的�
 COMMANDS
 恢复任务时，跳过已有 part-NN/result.json 的段；若所有段已下载但尚无完整成片，运行最后一段的命令继续本地合成。
 若超时，检查 progress.json、error.json 与对应 part-NN/result.json，再继续同一段。若命令报告分镜格式错误且尚未锁定，先修正 board.json。
+每当命令返回「等待下一段画面参考」时，结束本轮回复。工作台会在同一会话发送实际视频画面和下一段分镜。
+收到带 part 和 plannedShots 的资料时，逐镜观察前段视频的开头、中段和收尾，结合对应的已用提示词更新 plannedShots 中各镜的提示词。
+依 plannedShots 的 ID 和顺序写 part-NN/directions.json，格式为 {"contextId":"本轮资料中的 contextId","prompts":[{"id":"镜头ID","prompt":"完整提示词"}]}。
+沿用分镜时长、人物、场景和台词，只执行这一段相应的命令。
 最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。"""
 
 
@@ -79,15 +79,12 @@ def storyboard(meta, raw, run_id):
         if not isinstance(src, dict):
             raise Problem(f"镜头 {i} 格式无效。")
         images = src.get("images")
-        if not isinstance(images, list) or not images or any(
-            type(n) is not int or not 1 <= n <= len(meta["assets"]) for n in images
-        ) or len(images) != len(set(images)):
-            raise Problem(f"请为镜头 {i} 填写有效的素材编号 images。")
+        asset_ids = shot_image_ids(meta["assets"], images, i)
         shot = new_shot({**src, "duration": duration})
         if not shot["prompt"]:
             raise Problem(f"镜头 {i} 缺少视频提示词。")
-        shot["id"] = uuid.uuid5(uuid.NAMESPACE_URL, f"yingge/{run_id}/shot/{i}").hex
-        shot["assetIds"] = [meta["assets"][n-1]["id"] for n in images]
+        shot["id"] = quick_shot_id(run_id, i)
+        shot["assetIds"] = asset_ids
         included.update(images)
         project["shots"].append(shot)
     missing = [str(a["number"]) for a in meta["assets"] if a["number"] not in included]
@@ -165,17 +162,59 @@ def clip_file(folder, shot):
     return folder / ("clip-" + shot["id"] + ".mp4")
 
 
+def prepare_following_part(folder, meta, project, number):
+    dest = folder / f"part-{number:02}"
+    if (dest / "continuity.json").is_file() or (dest / "result.json").is_file():
+        return
+    history = []
+    for prev, durations in enumerate(meta["segments"][:number-1], 1):
+        part = folder / f"part-{prev:02}"
+        used = read(part / "input.json").get("shotPrompts", [])
+        start = 0
+        for i, duration in enumerate(durations):
+            shot = project["shots"][len(history)]
+            history.append(dict(id=shot["id"], number=len(history)+1, title=shot["title"], version=1,
+                                file=f"{part.name}/video.mp4", start=start, duration=duration,
+                                prompt=used[i] if used else shot["prompt"], promptSource="该段已用的分镜提示词"))
+            start += duration
+    planned = project["shots"][len(history):len(history)+len(meta["segments"][number-1])]
+    planned = [{k: s[k] for k in ("id", "title", "visual", "camera", "duration", "line", "prompt", "assetIds")} for s in planned]
+    context = {**meta, "kind":"quick-part", "part":number, "previousShots":history, "plannedShots":planned,
+               "contextId":continuity.signature(history+planned)}
+    dest.mkdir(exist_ok=True)
+    context["sharedSheets"] = continuity.write_sheets(dest, history, lambda key: folder / key, folder / "frame-cache", shared=True)
+    wan_tool.atomic_json(dest / "continuity.json", context)
+
+
+def apply_part_directions(part, shots):
+    snapshot, directions = part / "continuity.json", part / "directions.json"
+    if not snapshot.is_file() or not directions.is_file():
+        raise Problem("此段需先参考前段实际视频和已用提示词，在原会话写入本段 directions.json。")
+    context, draft = read(snapshot), read(directions)
+    rows = draft.get("prompts") if isinstance(draft, dict) else None
+    if not isinstance(rows, list) or len(rows) != len(shots) or draft.get("contextId") != context["contextId"]:
+        raise Problem("本段提示词与已完成的前镜不匹配，请根据本轮资料重新生成。")
+    for shot, row in zip(shots, rows):
+        if not isinstance(row, dict) or row.get("id") != shot["id"] or not string(row.get("prompt", "")):
+            raise Problem("本段需要按原分镜顺序提供每个镜头的 ID 和完整提示词。")
+        shot["prompt"] = row["prompt"].strip()
+
+
 def completed_shots(folder, meta, project):
     offset = 0
     for number, durations in enumerate(meta["segments"], 1):
         part = folder / f"part-{number:02}"
         task = read(part / "result.json")["task_id"]
+        req = part / "input.json"
+        used = read(req).get("shotPrompts", []) if req.is_file() else []
         start = 0
-        for duration in durations:
+        for i, duration in enumerate(durations):
             shot = project["shots"][offset]
             offset += 1
             key = "media/" + shot["id"] + ".mp4"
-            shot["takes"] = [dict(id=shot["id"], file=key, source="万相 · 快速出片", task=task)]
+            if used:
+                shot["prompt"] = used[i]
+            shot["takes"] = [dict(id=shot["id"], file=key, source="万相 · 快速出片", task=task, prompt=shot["prompt"])]
             shot["selected"] = shot["id"]
             yield shot, key, part, start
             start += duration
@@ -214,19 +253,30 @@ def process_part(folder, number):
     locked = folder / "locked-board.json"
     raw = read(locked if locked.is_file() else folder / "board.json")
     project = storyboard(meta, raw, folder.name)
-    requests = requests_for(meta, project)
     if not locked.is_file():
+        requests_for(meta, project)
         wan_tool.atomic_json(locked, raw)
     part = folder / f"part-{number:02}"
     part.mkdir(exist_ok=True)
     if not (part / "result.json").is_file():
-        req = requests[number-1]
+        start = sum(len(segment) for segment in meta["segments"][:number-1])
+        shots = project["shots"][start:start+len(meta["segments"][number-1])]
+        request_file = part / "input.json"
+        if request_file.is_file():
+            req = read(request_file)
+        else:
+            if meta.get("continuity") and number > 1:
+                prepare_following_part(folder, meta, project, number)
+                apply_part_directions(part, shots)
+            req = requests_for(meta, project)[number-1]
+            req["shotPrompts"] = [shot["prompt"] for shot in shots]
         for name in req["refs"]:
             if not re.fullmatch(r"ref-[1-9][0-9]*\.(jpg|png)", name):
                 raise Problem("参考图清单无效。")
             if not (part / name).is_file():
                 shutil.copyfile(folder / name, part / name)
-        wan_tool.atomic_json(part / "input.json", req)
+        if not request_file.is_file():
+            wan_tool.atomic_json(request_file, req)
         progress(folder, f"万相视频 · 第 {number} / {count} 段", number)
         wan_tool.run(part)
     elif not (part / "video.mp4").is_file():
@@ -238,7 +288,11 @@ def process_part(folder, number):
     if number == count:
         finish(folder, meta, project)
         return "成片已导出，可在映格播放或保存。"
-    message = f"第 {number} / {count} 段已完成，请在当前创作对话继续第 {number+1} 段。"
+    if meta.get("continuity"):
+        prepare_following_part(folder, meta, project, number+1)
+        message = f"第 {number} / {count} 段已完成，等待下一段画面参考。请结束本轮，工作台会自动继续。"
+    else:
+        message = f"第 {number} / {count} 段已完成，请在当前创作对话继续第 {number+1} 段。"
     progress(folder, message)
     return message
 
@@ -269,8 +323,10 @@ def main(folder, part):
 
 
 def reset_failed_part(folder, number):
-    state = folder / f"part-{number:02}/progress.json"
     with worker_lock(folder):
+        if not 1 <= number <= len(read(folder / "input.json")["segments"]):
+            raise Problem("当前没有可单独重生成的视频段。", 409)
+        state = folder / f"part-{number:02}/progress.json"
         if not state.is_file() or read(state).get("status") not in ("FAILED", "CANCELED"):
             raise Problem("这个视频段目前无需重新提交。", 409)
         db = state.with_name("submission.sqlite3")

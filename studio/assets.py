@@ -1,9 +1,7 @@
 """Image library shared by the projects in a workspace."""
-import json
-
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from .store import Problem, now, pick, string
+from .store import Problem, now, pick, selected_assets, string
 
 
 CATEGORIES = {"character": "人物", "scene": "场景"}
@@ -40,14 +38,21 @@ def add_asset(con, aid, fields, file, source):
 
 
 def assign_assets(store, shot, ids):
-    if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
-        raise Problem("请选择有效的资产图，每张只需添加一次。")
-    if len(ids) + bool(shot["reference"]) > 10:
+    if isinstance(ids, list) and len(ids) + bool(shot["reference"]) > 10:
         raise Problem("每个镜头最多使用 10 张参考图，包含单独上传的参考图。")
     with store.db() as con:
-        assets = {r["id"]: r for r in con.execute(
-            "SELECT id,archived FROM image_assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
-    previous = shot.get("assetIds", [])
-    if any(i not in assets or (assets[i]["archived"] and i not in previous) for i in ids):
-        raise Problem("选中的资产不存在或已归档，请重新选择。", 409)
+        selected_assets(con, ids, shot.get("assetIds", []))
     shot["assetIds"] = ids
+
+
+def describe_assets(rows):
+    return [dict(id=a["id"], number=n, name=a["name"], category=CATEGORIES[a["category"]],
+                 description=a["prompt"]) for n, a in enumerate(rows, 1)]
+
+
+def shot_image_ids(assets, numbers, shot_index, *, allow_empty=False):
+    if (not isinstance(numbers, list) or (not numbers and not allow_empty)
+            or any(type(n) is not int or not 1 <= n <= len(assets) for n in numbers)
+            or len(set(numbers)) != len(numbers)):
+        raise Problem(f"请为镜头 {shot_index} 填写有效的素材编号 images。")
+    return [assets[n - 1]["id"] for n in numbers]

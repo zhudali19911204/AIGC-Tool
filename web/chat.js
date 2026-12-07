@@ -28,20 +28,24 @@ export function createChat(api, esc, report, onRemoved) {
     return `<fieldset data-question="${i}"><legend>${esc(q.question || q.header)}</legend><div class="chat-options">${options}</div><input class="chat-answer" aria-label="填写回答" placeholder="填写回答"></fieldset>`;
   }
 
+  function historyMessages(messages, title="开始创作任务", expanded=new Set()) {
+    return messages.map(m => {
+      if (m.role === "tool") {
+        const status = toolStates[m.status] || "";
+        return `<details class="chat-tool" data-call="${esc(m.call)}" ${expanded.has(m.call) ? "open" : ""}><summary>${esc(m.title)} <small>${esc(status)}</small></summary><pre>${esc(m.text)}</pre></details>`;
+      }
+      const text = m.role === "user" && m.text === "/studio-task" ? title : m.text;
+      return `<article class="chat-message chat-${esc(m.role)}"><small>${esc(roles[m.role])}</small><div>${esc(text)}</div></article>`;
+    }).join("");
+  }
+
   function render(data) {
     state = data;
     const key = JSON.stringify(data.messages);
     if (messageKey !== key) {
       const nearEnd = stream.scrollHeight - stream.clientHeight - stream.scrollTop < 80;
       const expanded = new Set([...stream.querySelectorAll("details[open]")].map(d => d.dataset.call));
-      stream.innerHTML = data.messages.map(m => {
-        if (m.role === "tool") {
-          const status = toolStates[m.status] || "";
-          return `<details class="chat-tool" data-call="${esc(m.call)}" ${expanded.has(m.call) ? "open" : ""}><summary>${esc(m.title)} <small>${esc(status)}</small></summary><pre>${esc(m.text)}</pre></details>`;
-        }
-        const text = m.role === "user" && m.text === "/studio-task" ? $("#chat-title").textContent : m.text;
-        return `<article class="chat-message chat-${esc(m.role)}"><small>${esc(roles[m.role])}</small><div>${esc(text)}</div></article>`;
-      }).join("");
+      stream.innerHTML = historyMessages(data.messages,$("#chat-title").textContent,expanded);
       if (nearEnd || !messageKey) stream.scrollTop = stream.scrollHeight;
       messageKey = key;
     }
@@ -103,7 +107,7 @@ export function createChat(api, esc, report, onRemoved) {
     if (current !== epoch) return;
     render(data);
     timer = setInterval(() => refresh().catch(report), 800);
-    if (data.phase === "offline" && !data.messages.length) {
+    if (target.status === "running" && data.phase === "offline" && !data.messages.length) {
       const connected = await api(path + "/connect", "POST", {});
       if (current === epoch) render(connected);
     }
@@ -158,5 +162,5 @@ export function createChat(api, esc, report, onRemoved) {
     }
     post("decision", {id:item.id, option:option.optionId, answers});
   });
-  return {open, leave, get id() { return job?.id; }};
+  return {open, leave, historyMessages, get id() { return job?.id; }};
 }

@@ -85,7 +85,21 @@ def submit_once(folder, key, request):
             if row[0]:
                 return row[0]
             raise RuntimeError("上次提交尚未取得任务编号。请先在百炼核对任务记录，避免重复扣减额度。")
+        if request.get("requireContinuityPrompt"):
+            directions = folder / "continuity-prompt.json"
+            if not directions.is_file():
+                raise ValueError("请先根据前镜实际画面和提示词写入本镜的 continuity-prompt.json。")
+            refined = json.loads(directions.read_text("utf-8-sig"))
+            prompt = refined.get("prompt") if isinstance(refined, dict) else None
+            if not isinstance(prompt, str) or not prompt.strip() or refined.get("contextId") != request.get("contextId"):
+                raise ValueError("本镜的新提示词与前镜资料不匹配，请重新参考本次附图。")
+            text = "\n".join(filter(None, [request.get("style"), prompt.strip(), request.get("referenceText")]))
+            if len(text) > 20000:
+                raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
+            request = {**request, "prompt": text}
         data = payload(folder, request)
+        if request.get("kind") == "video":
+            atomic_json(folder / "submitted-prompt.json", {"prompt": request["prompt"]})
         ensure_job_exists(folder)
         con.execute("INSERT INTO submission VALUES(1,NULL)")
         con.commit()

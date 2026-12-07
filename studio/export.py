@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -93,6 +94,23 @@ def validate(project, mode):
         raise Problem("未找到 FFmpeg，请运行 setup.cmd 安装导出组件。")
 
 
+def select_versions(project, versions, path_for):
+    """Apply the requested cut to this export's private project snapshot."""
+    if not isinstance(versions, dict) or set(versions) != {shot["id"] for shot in project["shots"]}:
+        raise Problem("请为当前分镜序列中的每个镜头选择一个视频版本。")
+    selection = []
+    for shot in project["shots"]:
+        shot["selected"] = versions[shot["id"]]
+        take = active_take(shot)
+        if not take:
+            raise Problem(f"「{shot['title']}」中找不到所选视频版本，请重新选择。")
+        number = shot["takes"].index(take) + 1
+        if not path_for(take["file"]).is_file():
+            raise Problem(f"「{shot['title']}」版本 {number} 的视频文件缺失，请重新导入或选择其他版本。")
+        selection.append({"shot": shot["id"], "title": shot["title"], "take": take["id"], "version": number})
+    return selection
+
+
 def pin_preview_assets(store, project):
     files = {preview_image(project, s) for s in project["shots"]
              if s.get("assetIds") and not s["reference"] and not active_take(s)}
@@ -172,14 +190,16 @@ def compose(project, dest, path_for, report, captions, narration, scratch=None):
     (dest / "subtitles.srt").write_text(srt(project["shots"]), encoding="utf-8-sig")
 
 
-def render(store, project, jid, mode, captions, narration, scratch=None):
+def render(store, project, jid, mode, captions, narration, scratch=None, versions=None):
+    result = json.dumps({"versions": versions}, ensure_ascii=False) if versions is not None else None
+
     def report(message):
-        if not store.set_job(jid, "running", message):
+        if not store.set_job(jid, "running", message, result):
             raise InterruptedError("导出任务已删除。")
 
     try:
         compose(project, store.root / "exports" / jid, store.asset, report, captions, narration, scratch)
-        store.set_job(jid, "done", "分镜预演已导出" if mode == "preview" else "成片已导出")
+        store.set_job(jid, "done", "分镜预演已导出" if mode == "preview" else "成片已导出", result)
     except Exception as exc:
         error = (getattr(exc, "stderr", "") or str(exc)).strip()[-500:]
-        store.set_job(jid, "error", "导出失败：" + error)
+        store.set_job(jid, "error", "导出失败：" + error, result)

@@ -13,11 +13,12 @@ from PIL import Image
 from app import create_app
 from studio import export, image_tool, wan_tool
 from studio.store import Problem, preview_image
+from studio.vision import prompt_attachments
 
 
-def png():
+def png(color=(105, 55, 32)):
     data = BytesIO()
-    Image.new("RGB", (40, 60), (105, 55, 32)).save(data, "PNG")
+    Image.new("RGB", (40, 60), color).save(data, "PNG")
     return data.getvalue()
 
 
@@ -38,9 +39,9 @@ class AssetTests(unittest.TestCase):
         self.download_url = "https://img.example/portrait.png?signature=fixture"
         self.response = {"request_id": "req-image", "output": {"choices": [{"message": {"content": [{"image": self.download_url}]}}]}}
 
-    def upload(self, name="雨巷", category="scene"):
+    def upload(self, name="雨巷", category="scene", color=(105, 55, 32)):
         result = self.client.post("/api/assets", headers=self.headers,
-            data={"name": name, "category": category, "prompt": "暖色", "file": (BytesIO(png()), "输入.png")})
+            data={"name": name, "category": category, "prompt": "暖色", "file": (BytesIO(png(color)), "输入.png")})
         self.assertEqual(result.status_code, 201, result.json)
         return result.json
 
@@ -55,14 +56,118 @@ class AssetTests(unittest.TestCase):
         launch.assert_called_once_with(jid, new=True)
         return jid, self.root / "runs" / jid
 
+    def test_board_sends_ordered_asset_pixels_and_adopts_per_shot_references(self):
+        hero = self.upload("女主", "character", "blue")
+        scene = self.upload("大厅", "scene", "red")
+        unused = self.upload("无关素材")
+        ids = [scene["id"], hero["id"]]
+        source = self.store.read(self.pid)
+        jid, folder = self.start("board", boardBrief={"name":"另一部片","brief":"","target":6,"briefAssetIds":ids})
+        self.assertEqual(self.store.read(self.pid), source)
+        cfg = json.loads((folder/".qwen/settings.json").read_text("utf8"))
+        self.assertTrue(cfg["modelProviders"]["openai"][0]["generationConfig"]["modalities"]["image"])
+        with self.assertRaisesRegex(Problem, "图片输入"):
+            prompt_attachments(folder, False)
+        content, first, second = prompt_attachments(folder, True)
+        context = json.loads(content["resource"]["text"])
+        self.assertEqual((context["kind"], context["target"], context["brief"]), ("board", 6, ""))
+        self.assertEqual(context["referenceLabels"], ["场景「大厅」", "人物「女主」"])
+        self.assertEqual([a["id"] for a in context["assets"]], ids)
+        self.assertNotIn(unused["id"], content["resource"]["text"])
+        self.assertEqual([base64.b64decode(b["data"]) for b in (first, second)],
+                         [self.store.asset(a["file"]).read_bytes() for a in (scene, hero)])
+        self.assertIn("images", context["taskInstructions"])
+        for aid in ids:
+            path = "/api/assets/"+aid
+            self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 409)
+            self.client.patch(path, headers=self.headers, json={"archived":True})
+        shots = [{"title":t, "duration":2, "prompt":t, "images":images} for t,images in
+                 (("门厅",[1]),("主角进门",[2,1]),("片尾",[]))]
+        (folder/"result.json").write_text(json.dumps({"script":"成片剧本","shots":shots}), "utf8")
+        self.agent.sync(self.store.job(jid))
+        job = self.store.job(jid)
+        self.assertEqual(job["status"], "ready", job["message"])
+        self.assertEqual(json.loads(job["result"])["assetLabels"][hero["id"]], "人物「女主」")
+        adopted = self.client.post(f"/api/jobs/{jid}/adopt", headers=self.headers, json={}).json
+        self.assertNotEqual(adopted["id"], self.pid)
+        self.assertEqual(adopted["briefAssetIds"], ids)
+        self.assertEqual([s["assetIds"] for s in adopted["shots"]], [[ids[0]], ids[::-1], []])
+        self.assertEqual(self.store.read(self.pid), source)
+        for s in adopted["shots"]:
+            _, refs, _ = self.agent.prepare(adopted, "video", s["id"])
+            self.assertEqual(refs, [adopted["shotAssets"][i]["file"] for i in s["assetIds"]])
+
+    def test_saved_brief_assets_archive_copy_clear_and_reopen(self):
+        hero = self.upload("主角", "character")["id"]
+        url = "/api/assets/"+hero
+        saved = self.client.patch(self.project_url, headers=self.headers, json={"briefAssetIds":[hero]}).json
+        reopened = create_app(self.root).extensions["studio"][0].read(self.pid)
+        self.assertEqual(reopened["briefAssetIds"], [hero])
+        self.assertEqual(reopened["shotAssets"][hero]["name"], "主角")
+        _, plain = self.start("board", boardBrief={"briefAssetIds":[]})
+        manifest = json.loads((plain/"input.json").read_text("utf8"))
+        self.assertEqual(manifest["refs"], [])
+        self.assertNotIn("assets", manifest)
+        self.assertEqual(self.store.read(self.pid)["briefAssetIds"], [hero])
+        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 409)
+        self.client.patch(url, headers=self.headers, json={"archived":True})
+        fields = {"name":"副本","briefAssetIds":[hero]}
+        self.assertEqual(self.client.post("/api/projects", headers=self.headers, json=fields).status_code, 409)
+        copied = self.client.post("/api/projects", headers=self.headers, json={
+            **fields,"sourceProject":self.pid,"sourceRevision":saved["revision"]})
+        self.assertEqual(copied.status_code, 201)
+        self.client.patch(self.project_url, headers=self.headers, json={"briefAssetIds":[]})
+        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 409)
+        self.client.patch("/api/projects/"+copied.json["id"], headers=self.headers, json={"briefAssetIds":[]})
+        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 200)
+
+    def test_board_rejects_bad_selections_and_can_correct_invalid_shot_numbers(self):
+        aid = self.upload()["id"]
+        for ids, status in (([aid,aid],400),([aid,None],400),(None,400),([str(i) for i in range(11)],400),(["gone"],409)):
+            with self.subTest(ids=ids):
+                result = self.client.post(self.project_url+"/jobs", headers=self.headers,
+                                          json={"kind":"board","boardBrief":{"briefAssetIds":ids}})
+                self.assertEqual(result.status_code,status)
+        self.assertFalse(self.store.jobs(self.pid))
+        jid, folder = self.start("board", boardBrief={"briefAssetIds":[aid],"target":3})
+        for numbers, valid in ((None,False), ([True],False), ([2],False), ([1,1],False), ([1],True)):
+            shot = {"prompt":"俯视","duration":3,"images":numbers}
+            (folder/"result.json").write_text(json.dumps({"script":"剧本","shots":[shot]}), "utf8")
+            self.agent.sync(self.store.job(jid))
+            job = self.store.job(jid)
+            if valid:
+                self.assertEqual(job["status"], "ready", job["message"])
+            else:
+                self.assertEqual(job["status"], "paused")
+                self.assertIn("images", job["message"])
+        self.assertEqual(self.client.post(f"/api/jobs/{jid}/close", headers=self.headers, json={}).status_code, 200)
+        self.assertEqual(self.client.delete("/api/assets/"+aid, headers=self.headers).status_code, 200)
+
+    def test_asset_archived_while_preparing_board_is_not_queued(self):
+        aid = self.upload()["id"]
+        prepare = self.agent.write_run
+        def archive_after_snapshot(*args):
+            prepare(*args)
+            self.client.patch("/api/assets/"+aid, headers=self.headers, json={"archived":True})
+        with patch.object(self.agent, "write_run", side_effect=archive_after_snapshot), \
+                patch.object(self.agent,"require_ready"), patch.object(self.agent,"launch") as launch:
+            result = self.client.post(self.project_url+"/jobs", headers=self.headers,
+                                      json={"kind":"board","boardBrief":{"briefAssetIds":[aid]}})
+        self.assertEqual(result.status_code, 409)
+        launch.assert_not_called()
+        self.assertEqual(self.store.jobs(self.pid), [])
+        self.assertEqual(self.store.read(self.pid)["briefAssetIds"], [])
+
     def test_shared_library_edit_archive_restore_delete_and_legacy_shots(self):
         with self.store.db(write=True) as con:
             row = con.execute("SELECT body FROM projects WHERE id=?", (self.pid,)).fetchone()
             legacy = json.loads(row[0])
+            legacy.pop("briefAssetIds", None)
             for shot in legacy["shots"]:
                 shot.pop("assetIds")
             con.execute("UPDATE projects SET body=? WHERE id=?", (json.dumps(legacy), self.pid))
         self.assertEqual(self.store.read(self.pid)["shots"][0]["assetIds"], [])
+        self.assertEqual(self.store.read(self.pid)["briefAssetIds"], [])
         a = self.upload()
         aid, sid = a["id"], self.shots[0]["id"]
         path = "/api/assets/" + aid

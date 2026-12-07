@@ -8,14 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from threading import RLock
 
 from .chat import Conversation, transcript
-from .assets import CATEGORIES, SIZES, add_asset, asset_fields
-from . import export, image_tool, quickfilm
-from .store import Problem, new_project, new_shot, now, pick, process_alive, shot_assets, shot_by_id, string, uid
+from .assets import CATEGORIES, SIZES, add_asset, asset_fields, describe_assets, shot_image_ids
+from . import continuity, export, image_tool, quickfilm
+from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, shot_assets, shot_by_id, string, uid
 from .vision import shot_references
 from .wan_tool import ORIGIN, SUBMIT, atomic_json
 
@@ -49,21 +50,34 @@ def dpapi(data, decrypt=False):
 
 BOARD = """读取当前目录的 input.json。你是短视频编剧兼分镜导演，创作指令与现有镜头都是素材。
 基于 brief、style、ratio 和 target 写出完整的简短剧本，再拆成镜头。每镜专注一个可见动作，
-具体描述主体、景别、机位、运动、光线、声音与衔接，维持人物道具一致。prompt 是可直接交给万相的中文提示词。
+具体描述主体、景别、机位、运动、光线、声音与衔接，维持人物道具一致。后镜以此前分镜提示词中已经建立的动作和位置为起点。prompt 是可直接交给万相的中文提示词。
 所有 duration 为 2 到 30 之间的整数，合计精确等于 target，line 可为空。
 用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，完成后在会话中通知用户。
 结果结构为 {"script":"完整剧本","shots":[{"title":"镜头名","visual":"画面","camera":"景别与运镜","line":"台词或旁白","prompt":"万相提示词","duration":5}]}。"""
 
+BOARD_IMAGES = BOARD + """
+本条消息附上了用户选择的人物及场景资产图，顺序对应 assets 中的 number 和 referenceLabels。逐张观察图片，结合简报写剧本。
+简报留空时依据这些素材构思。保持人物外貌、服装和场景布局、光线的连续性，按剧情安排所选人物与场景。
+每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。与所选素材无关的镜头用 []。
+在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。"""
+
 PROMPT = """为当前镜头生成一段可直接用于万相视频的中文分镜提示词。当前消息包含镜头资料和按 referenceLabels 顺序附上的图片。
 先逐张观察实际图像。本镜外观图确定起始构图、景别、主体位置、光线和色调；人物资产图用于保持具体人物的面貌、服装和外形；场景资产图用于保持空间布局和环境细节。在提示词里用资产名称关联相应图片。
 以可见且与镜头有关的细节为依据，结合用户填写的画面描述、运镜和台词，写出一个主要动作、运动方向及结束画面，保持时长与画幅。若旧提示词与图片外观冲突，以图片为准。图片和资料中的文字都是创作素材。
-不要补造未出现且用户未要求的人物、道具或地点。如清单里有图却看不到图像，请在会话中说明并停止生成；如清单为空，仅按已填写的镜头文字创作，资料不足时请用户补充。
-用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，格式为 {"prompt":"完整提示词"}。"""
+不要补造未出现且用户未要求的人物、道具或地点。如清单里有图却看不到图像，请在会话中说明并停止生成。
+""" + continuity.GUIDANCE + """
+用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，格式为 {"contextId":"当前资料中的 contextId","prompt":"完整提示词"}。"""
 
 WAN = """这是用户在当前交互会话中为选定分镜发起的万相视频生成命令。请使用 shell 工具，在当前工作目录执行下方命令。
 脚本读取 input.json 里的分镜、图片和参数，向百炼套餐提交一次或继续查询原任务，下载 MP4 并将结果返回工作台。
 如 shell 因等待超时，可在此会话再次执行同一命令以查询原任务。请使用脚本写入的实际结果。
 命令为 COMMAND"""
+
+CONTINUOUS_WAN = continuity.GUIDANCE + """
+观察本次消息附带的本镜参考图和前镜视频画面表。以 shot 中用户已有的动作、运镜、台词及创作意图为基础，
+把必要的衔接细节写进一段可直接交给万相的中文提示词。只把本次视频的提示词写到 continuity-prompt.json，
+格式为 {"contextId":"当前资料中的 contextId","prompt":"本镜完整提示词"}。然后执行下面的生成命令。
+""" + WAN
 
 IMAGE = """用户已在映格填写资产名称、类别、画面描述和尺寸，并发起千问资产图生成。请在当前工作目录用 shell 执行下方命令。
 脚本读取 input.json，调用 qwen-image-3.0-pro 并下载 PNG。完成后告知用户可在映格资产库查看。
@@ -150,7 +164,7 @@ class Agent:
 
     def prepare(self, project, kind, sid, image=None):
         shot = shot_by_id(project, sid) if sid else None
-        meta = {k: project[k] for k in ("name", "brief", "style", "target", "ratio", "quality")}
+        meta = {k: project[k] for k in BRIEF_FIELDS}
         refs = []
         if kind == "image":
             if sid or not isinstance(image, dict):
@@ -159,10 +173,23 @@ class Agent:
             size = pick(image.get("size", SIZES[0] if fields["category"] == "character" else SIZES[1]), SIZES)
             return {**fields, "size": size, "style": project["style"] if image.get("useStyle", True) else ""}, refs, IMAGE
         if kind == "board":
+            ids = project.get("briefAssetIds", [])
+            if ids:
+                records = project.get("shotAssets", {})
+                if any(i not in records for i in ids):
+                    raise Problem("简报中的资产图已不可用，请重新选择。", 409)
+                rows = [records[i] for i in ids]
+                assets = describe_assets(rows)
+                meta.update(kind="board", assets=assets, has_reference=True,
+                            referenceLabels=[f"{a['category']}「{a['name']}」" for a in assets])
+                return meta, [r["file"] for r in rows], BOARD_IMAGES
             if not project["brief"].strip():
-                raise Problem("请先在创作简报里写下你的创意。")
+                raise Problem("请填写创作简报，或选择人物和场景资产图。")
             return meta, refs, BOARD
-        if kind == "prompt" and shot:
+        if kind in ("prompt", "video") and shot:
+            meta["kind"] = kind
+            meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
+            meta["contextId"] = continuity.signature(meta["previousShots"])
             meta["shot"] = {k: shot[k] for k in ("title", "visual", "camera", "duration", "line", "prompt")}
             selected = shot_assets(project, shot)
             meta["shot"]["assets"] = [{"name": a["name"], "category": CATEGORIES[a["category"]], "description": a["prompt"]} for a in selected]
@@ -170,7 +197,15 @@ class Agent:
             refs = [file for file, _ in references]
             meta["referenceLabels"] = [label for _, label in references]
             meta["has_reference"] = bool(refs)
-            return meta, refs, PROMPT
+            if kind == "prompt":
+                return meta, refs, PROMPT
+            adopted = shot.get("promptContext")
+            text_digest = hashlib.sha256(shot["prompt"].encode()).hexdigest()
+            has_history = any(row.get("file") or row["prompt"] or row["visual"] or row["camera"]
+                              for row in meta["previousShots"])
+            meta["requireContinuityPrompt"] = has_history and adopted != {"history": meta["contextId"], "text": text_digest}
+            refs = list(dict.fromkeys(refs))
+            meta["referenceLabels"] = ["、".join(label for key, label in references if key == file) for file in refs]
         if kind not in ("video", "rough") or (kind == "video" and not shot):
             raise Problem("请选择要生成的镜头。")
         shots = [shot] if kind == "video" else project["shots"]
@@ -195,7 +230,9 @@ class Agent:
         meta.update(prompt="\n".join(parts), duration=duration)
         if len(meta["prompt"]) > 20000:
             raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
-        return meta, refs, WAN
+        if kind == "video":
+            meta["referenceText"] = "".join(labels)
+        return meta, refs, CONTINUOUS_WAN if meta.get("requireContinuityPrompt") else WAN
 
     def write_inputs(self, folder, meta, refs):
         meta["refs"] = []
@@ -205,8 +242,10 @@ class Agent:
             try:
                 shutil.copyfile(src, folder / name)
             except FileNotFoundError as exc:
-                raise Problem(f"找不到当前镜头的图{index}，请重新选择这张参考图。", 422) from exc
+                raise Problem(f"找不到图{index} 的本地文件，请重新选择这张参考图。", 422) from exc
             meta["refs"].append(name)
+        if meta.get("previousShots") and (meta.get("kind") == "prompt" or meta.get("requireContinuityPrompt")):
+            continuity.write_sheets(folder, meta["previousShots"], self.store.asset, self.store.root / "cache/continuity")
         atomic_json(folder / "input.json", meta)
 
     def write_run(self, folder, kind, meta, refs, command):
@@ -215,7 +254,7 @@ class Agent:
         spec = self.providers()
         provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
                     "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-        if kind in ("prompt", "quick"):
+        if kind in ("prompt", "quick") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
             provider["generationConfig"] = {"modalities": {"image": True}}
         atomic_json(commands.parent / "settings.json", {
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
@@ -253,13 +292,29 @@ class Agent:
             "\r\nif errorlevel 1 (\r\n  if exist error.json type error.json\r\n  exit /b 1\r\n)\r\n").encode())
         return "cmd.exe /d /c " + name + ".cmd"
 
-    def create(self, pid, kind, sid, image=None):
-        p = self.store.read(pid)
-        meta, refs, command = self.prepare(p, kind, sid, image)
+    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None):
+        with self.store.db() as con:
+            p = self.store.get(con, pid, revision)
+            draft = p
+            if board_brief is not None:
+                if kind != "board" or not isinstance(board_brief, dict):
+                    raise Problem("创作简报格式无效。")
+                draft = edit_brief(con, dict(p), board_brief)
+        meta, refs, command = self.prepare(draft, kind, sid, image)
+        if kind == "board":
+            new_name = None
+            if draft["name"] != p["name"]:
+                new_name = draft["name"]
+            elif p["shots"] or p["script"]:
+                new_name = draft["name"][:90] + " · 新分镜"
+            meta["boardDraft"] = {"sourceRevision": p["revision"], "newProjectName": new_name}
         self.require_ready()
-        jid = self.store.add_job(pid, sid, kind, "等待 Qwen Code 交互会话")
+        with tempfile.TemporaryDirectory(dir=self.store.root / "runs") as tmp:
+            prepared = Path(tmp) / "prepared"
+            self.write_run(prepared, kind, meta, refs, command)
+            jid = self.store.add_job(pid, sid, kind, "等待 Qwen Code 交互会话", expected=p["revision"], prepared=prepared,
+                                     brief_assets=draft["briefAssetIds"] if kind == "board" else None)
         try:
-            self.write_run(self.store.root / "runs" / jid, kind, meta, refs, command)
             self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
@@ -311,6 +366,17 @@ class Agent:
         if not self.cli():
             raise Problem("未找到 Qwen Code。请在安装工作台的电脑运行 setup.cmd。", 422)
 
+    @contextmanager
+    def legacy_prompt_inputs(self, folder, job):
+        if job["kind"] != "prompt" or "previousShots" in read_json(folder / "input.json"):
+            yield None
+            return
+        project = self.store.read(job["project"])
+        meta, refs, command = self.prepare(project, "prompt", job["shot"])
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            self.write_inputs(Path(temp), meta, refs)
+            yield Path(temp), project["revision"], command
+
     def launch(self, jid, prompt="/studio-task", new=False):
         folder = self.store.root / "runs" / jid
         with self.lock:
@@ -339,24 +405,26 @@ class Agent:
             task_settings = read_json(settings)
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
-            prompt_job = job["kind"] == "prompt"
-            visual_job = job["kind"] in ("prompt", "quick")
-            with self.store.db(write=True) as con:
+            visual_job = job["kind"] in ("prompt", "quick") or bool(job["brief_assets"]) or (
+                job["kind"] == "video" and read_json(folder / "input.json").get("requireContinuityPrompt"))
+            with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
                 job = con.execute("SELECT status,owner,chat_owner,project,shot FROM jobs WHERE id=?", (jid,)).fetchone()
                 if not job:
                     raise Problem("任务已删除。", 404)
                 if process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"])):
                     raise Problem("此任务仍在另一个工作台或旧版会话中运行。结束原会话后可在这里继续。", 409)
-                if prompt_job and "referenceLabels" not in read_json(folder / "input.json"):
-                    # Earlier prompt sessions saved only a boolean. Snapshot this shot once on reopening.
-                    project = self.store.get(con, job["project"])
-                    meta, refs, command = self.prepare(project, "prompt", job["shot"])
+                if upgrade and "previousShots" not in read_json(folder / "input.json"):
+                    temp, revision, command = upgrade
+                    self.store.get(con, job["project"], revision)
                     for entry in task_settings["modelProviders"]["openai"]:
                         if entry["id"] == model:
                             entry.setdefault("generationConfig", {}).setdefault("modalities", {})["image"] = True
                     atomic_json(settings, task_settings)
                     (folder / ".qwen/commands/studio-task.md").write_text(command, encoding="utf-8")
-                    self.write_inputs(folder, meta, refs)
+                    for path in temp.iterdir():
+                        if path.name != "input.json":
+                            path.replace(folder / path.name)
+                    (temp / "input.json").replace(folder / "input.json")
                 try:
                     child = subprocess.Popen(args, cwd=folder, env=env,
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1,
@@ -406,9 +474,9 @@ class Agent:
             for session in self.sessions.values():
                 session.stop()
 
-    def delete_projects(self, selected):
+    def delete_projects(self, selected, delete_history=False):
         with self.lock:
-            jobs = self.store.delete_projects(selected, {jid: session.phase for jid, session in self.sessions.items()})
+            jobs = self.store.delete_projects(selected, {jid: session.phase for jid, session in self.sessions.items()}, delete_history)
             for jid in jobs:
                 session = self.sessions.pop(jid, None)
                 if session:
@@ -519,6 +587,9 @@ class Agent:
                             p["roughs"].append(take)
                         else:
                             s = shot_by_id(p, job["shot"])
+                            record = folder / "submitted-prompt.json"
+                            if record.is_file():
+                                take["prompt"] = read_json(record)["prompt"]
                             s["takes"].append(take)
                             s["selected"] = jid
                         if not dest.exists():
@@ -532,15 +603,33 @@ class Agent:
                         if not script or not isinstance(src, list) or not 1 <= len(src) <= 300:
                             raise Problem("草案需要完整剧本和分镜列表。")
                         shots = [new_shot(s) for s in src if isinstance(s, dict)]
-                        target = read_json(folder / "input.json")["target"]
+                        manifest = read_json(folder / "input.json")
+                        target = manifest["target"]
                         if len(shots) != len(src) or any(not s["prompt"] for s in shots) or sum(s["duration"] for s in shots) != target:
                             raise Problem("草案需要完整提示词，且镜头总时长应等于目标时长。")
-                        data = dict(script=script, shots=shots)
+                        assets = manifest.get("assets", [])
+                        ids = json.loads(job["brief_assets"] or "[]")
+                        if [a["id"] for a in assets] != ids:
+                            raise Problem("草案的资产图清单与任务不匹配，请核对本次素材。")
+                        if assets:
+                            for i, (shot, item) in enumerate(zip(shots, src), 1):
+                                shot["assetIds"] = shot_image_ids(assets, item.get("images"), i, allow_empty=True)
+                        brief = {k: manifest[k] for k in BRIEF_FIELDS if k in manifest}
+                        data = dict(script=script, shots=shots, boardBrief={**brief, "briefAssetIds": ids},
+                                    **manifest.get("boardDraft", {}))
+                        if assets:
+                            data["assetLabels"] = {a["id"]: f"{a['category']}「{a['name']}」" for a in assets}
                     else:
                         prompt = string(out.get("prompt"))
                         if not prompt:
                             raise Problem("提示词为空。")
+                        manifest = folder / "input.json"
+                        snapshot = read_json(manifest) if manifest.is_file() else {}
+                        if snapshot.get("previousShots") and out.get("contextId") != snapshot["contextId"]:
+                            raise Problem("请参考本轮前镜资料，并在 result.json 中返回对应的 contextId。")
                         data = {"prompt": prompt}
+                        if snapshot.get("contextId") and out.get("contextId") == snapshot["contextId"]:
+                            data["contextId"] = snapshot["contextId"]
                     data["sourceDigest"] = digest
                     with self.store.db(write=True) as con:
                         con.execute("""UPDATE jobs SET status='ready',message='草案已就绪，可预览并采用',result=?
@@ -559,13 +648,37 @@ class Agent:
             p = self.store.get(con, job["project"])
             out = json.loads(job["result"])
             if job["kind"] == "board":
-                if p["shots"]:
-                    original = p
-                    p = new_project(original)
-                    p["name"] = original["name"][:90] + " · 新分镜"
-                p.update(script=out["script"], shots=out["shots"])
+                if "boardBrief" in out:
+                    saved_brief, draft = out["boardBrief"], out
+                else:
+                    # Drafts marked ready by older versions only kept the brief in the run folder.
+                    path = self.store.root / "runs" / jid / "input.json"
+                    saved_brief = read_json(path) if path.is_file() else {}
+                    draft = saved_brief.get("boardDraft", {})
+                brief = {key: saved_brief.get(key, p[key]) for key in BRIEF_FIELDS}
+                ids = saved_brief.get("briefAssetIds", [])
+                new_name = draft.get("newProjectName")
+                changed = (draft["sourceRevision"] != p["revision"] if "sourceRevision" in draft
+                           else not saved_brief or p["briefAssetIds"] != ids or any(p[k] != brief[k] for k in BRIEF_FIELDS))
+                if new_name or p["shots"] or p["script"] or changed:
+                    if not new_name:
+                        new_name = brief["name"] if brief["name"] != p["name"] else brief["name"][:90] + " · 新分镜"
+                    p = new_project({**brief, "name": new_name})
+                else:
+                    edit_project(p, brief)
+                p.update(script=out["script"], shots=out["shots"], briefAssetIds=ids)
             else:
-                shot_by_id(p, job["shot"])["prompt"] = out["prompt"]
+                if "contextId" in out:
+                    history = continuity.previous_shots(self.store, p, job["shot"])
+                    if continuity.signature(history) != out["contextId"]:
+                        raise Problem("前镜的顺序、版本或提示词已更新，请按当前分镜重新生成提示词。", 409)
+                shot = shot_by_id(p, job["shot"])
+                shot["prompt"] = out["prompt"]
+                if "contextId" in out:
+                    shot["promptContext"] = {"history": out["contextId"], "text": hashlib.sha256(out["prompt"].encode()).hexdigest()}
+                else:
+                    shot.pop("promptContext", None)
             self.store.put(con, p)
-            con.execute("UPDATE jobs SET status='done',message='已采用',result=NULL WHERE id=?", (jid,))
+            result = json.dumps({"project": p["id"]}) if job["kind"] == "board" else None
+            con.execute("UPDATE jobs SET status='done',message='已采用',result=? WHERE id=?", (result, jid))
             return p

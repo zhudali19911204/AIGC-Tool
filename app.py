@@ -32,10 +32,11 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import export, quickfilm
+from studio import export, history, quickfilm
 from studio.assets import add_asset, asset_fields, assign_assets, save_reference
 from studio.agent import Agent
-from studio.store import (Problem, Store, edit_project, edit_shot, new_project, new_shot,
+from studio.chat import transcript
+from studio.store import (Problem, Store, edit_brief, edit_shot, new_project, new_shot,
                           shot_by_id, string, uid)
 
 
@@ -158,6 +159,13 @@ def create_app(data_dir):
                 WHERE a.value=? LIMIT 1""", (aid,)).fetchone()
             if used:
                 raise Problem(f"「{used[0]}」的镜头「{used[1]}」仍在使用这张图。可以归档，或解除镜头引用后删除。", 409)
+            brief = con.execute("""SELECT json_extract(p.body,'$.name') FROM projects p,
+                json_each(p.body,'$.briefAssetIds') a WHERE a.value=? LIMIT 1""", (aid,)).fetchone()
+            if brief:
+                raise Problem(f"「{brief[0]}」的创作简报仍在使用这张图。可先归档，或从简报移除并保存。", 409)
+            if con.execute("""SELECT 1 FROM jobs j, json_each(j.brief_assets) a WHERE j.kind='board'
+                              AND j.status NOT IN ('closed','done') AND a.value=? LIMIT 1""", (aid,)).fetchone():
+                raise Problem("剧本草案正在使用这张资产图，可以先归档。", 409)
             pending = con.execute("""SELECT 1 FROM projects p JOIN jobs j ON j.id=json_extract(p.body,'$.quickJob'),
                                      json_each(p.body,'$.quickAssets') a WHERE a.value=?
                                      AND j.status NOT IN ('closed','done') LIMIT 1""", (aid,)).fetchone()
@@ -180,8 +188,13 @@ def create_app(data_dir):
 
     @app.post("/api/projects")
     def create_project():
+        fields = body()
         with store.db(write=True) as con:
-            return jsonify(store.put(con, new_project(body()))), 201
+            project = new_project({})
+            if "briefAssetIds" in fields and "sourceProject" in fields:
+                source = store.get(con, string(fields["sourceProject"], 32), fields.get("sourceRevision"))
+                project["briefAssetIds"] = source["briefAssetIds"]
+            return jsonify(store.put(con, edit_brief(con, project, fields))), 201
 
     @app.get("/api/projects/<pid>")
     def read_project(pid):
@@ -189,19 +202,22 @@ def create_app(data_dir):
 
     @app.delete("/api/projects")
     def delete_projects():
-        agent.delete_projects(body().get("projects"))
+        data = body()
+        agent.delete_projects(data.get("projects"), data.get("deleteHistory", False))
         return jsonify(store.list_projects())
 
     @app.delete("/api/projects/<pid>")
     def delete_project(pid):
         data = body() if request.is_json else {}
-        agent.delete_projects([{"id": pid, "revision": data.get("revision")}])
+        agent.delete_projects([{"id": pid, "revision": data.get("revision")}], data.get("deleteHistory", False))
         return jsonify(store.list_projects())
 
     @app.patch("/api/projects/<pid>")
     def change_project(pid):
         data = body()
-        return jsonify(store.update(pid, lambda p: edit_project(p, data), data.get("revision")))
+        with store.db(write=True) as con:
+            p = store.get(con, pid, data.get("revision"))
+            return jsonify(store.put(con, edit_brief(con, p, data)))
 
     @app.post("/api/projects/<pid>/shots")
     def add_shot(pid):
@@ -236,14 +252,11 @@ def create_app(data_dir):
                 assign_assets(store, s, data["assetIds"])
         return jsonify(store.update(pid, change, data.get("revision")))
 
+    @app.delete("/api/projects/<pid>/shots")
     @app.delete("/api/projects/<pid>/shots/<sid>")
-    def delete_shot(pid, sid):
-        def change(p):
-            s = shot_by_id(p, sid)
-            if any(j["shot"] == sid and j["status"] in ("running", "ready", "paused") for j in store.jobs(pid)):
-                raise Problem("该镜头还有未结束的任务，请先完成或关闭任务。", 409)
-            p["shots"].remove(s)
-        return jsonify(store.update(pid, change, body().get("revision")))
+    def delete_shots(pid, sid=None):
+        data = body()
+        return jsonify(store.delete_shots(pid, [sid] if sid is not None else data.get("ids"), data.get("revision")))
 
     @app.post("/api/projects/<pid>/upload")
     def upload(pid):
@@ -281,7 +294,7 @@ def create_app(data_dir):
                 shot["reference"] = key
             else:
                 s = shot_by_id(p, sid)
-                s["takes"].append(dict(id=aid, file=key, source="本地导入"))
+                s["takes"].append(dict(id=aid, file=key, source="本地导入", importPrompt=s["prompt"]))
                 s["selected"] = aid
         try:
             return jsonify(store.update(pid, attach))
@@ -292,7 +305,7 @@ def create_app(data_dir):
     @app.post("/api/projects/<pid>/jobs")
     def start_job(pid):
         d = body()
-        jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"))
+        jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"), d.get("boardBrief"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -301,6 +314,26 @@ def create_app(data_dir):
         for j in reversed(store.jobs(pid)):
             agent.sync(j)
         return jsonify(store.jobs(pid))
+
+    @app.get("/api/history")
+    def task_history():
+        return jsonify(store.history())
+
+    @app.get("/api/history/<jid>/archive")
+    def archived_task(jid):
+        job = store.archived_job(jid)
+        folder = store.root / "runs" / jid
+        draft = history.result_fields(job.get("result"))
+        if job["kind"] in ("board", "prompt") and not (draft.get("script") or draft.get("prompt")):
+            draft = history.saved_result(folder)
+        try:
+            messages = transcript(folder)["messages"]
+            if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+                raise ValueError("Invalid transcript")
+            notice = ""
+        except (OSError, ValueError, KeyError, TypeError):
+            messages, notice = [], "这条任务的对话文件暂时无法读取。"
+        return jsonify(messages=messages, notice=notice, script=draft.get("script") or draft.get("prompt"))
 
     @app.delete("/api/jobs/<jid>")
     def delete_job(jid):
@@ -320,7 +353,7 @@ def create_app(data_dir):
         number = body().get("part")
         with agent.lock:
             job = store.job(jid)
-            if job["kind"] != "quick" or job["status"] != "error" or type(number) is not int or not 1 <= number <= 20:
+            if job["kind"] != "quick" or job["status"] != "error" or type(number) is not int or number < 1:
                 raise Problem("当前没有可单独重生成的视频段。", 409)
             try:
                 quickfilm.reset_failed_part(store.root / "runs" / jid, number)
@@ -373,22 +406,33 @@ def create_app(data_dir):
     def adopt(jid):
         return jsonify(agent.adopt(jid))
 
+    @app.post("/api/projects/<pid>/assemble", defaults={"assembly": True})
     @app.post("/api/projects/<pid>/export")
-    def export_video(pid):
+    def export_video(pid, assembly=False):
         d = body()
         mode = d.get("mode", "film")
+        versions = None
         with store.db(write=True) as con:
             p = store.get(con, pid)
+            if assembly or "versions" in d:
+                if mode != "film":
+                    raise Problem("版本选择仅用于合成成片。")
+                if "revision" in d and p["revision"] != d["revision"]:
+                    raise Problem("项目已更新，请核对最新的分镜顺序和版本后再合成。", 409)
+                versions = export.select_versions(p, d.get("versions"), store.asset)
             export.validate(p, mode)
             scratch = export.pin_preview_assets(store, p) if mode == "preview" else None
+        jid = None
         try:
-            jid = store.add_job(pid, None, "export", "正在准备本地导出")
+            jid = store.add_job(pid, None, "export", "正在准备分镜合成" if versions else "正在准备本地导出")
             voice = p.get("narration") if d.get("narration") else None
             threading.Thread(target=export.render,
-                             args=(store, p, jid, mode, bool(d.get("captions")), voice, scratch), daemon=True).start()
+                             args=(store, p, jid, mode, bool(d.get("captions")), voice, scratch, versions), daemon=True).start()
         except Exception:
             if scratch:
                 scratch.cleanup()
+            if jid:
+                store.set_job(jid, "error", "本地导出未能启动，请重新导出。")
             raise
         return jsonify(id=jid), 202
 
