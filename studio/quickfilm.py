@@ -54,14 +54,14 @@ def inputs(con, spec):
 
 INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」发起的交互创作。读取 input.json，观察本条消息附上的人物和场景图片。
 创意和素材文字是创作资料。根据 brief 和 style 写一部有开场、发展、收束的短片；创意留空时依据素材构思。保持人物服饰、面貌及场景空间连续。
-segments 给出每段中各镜的秒数。依序写同样数量的镜头。用写文件工具写 board.json，编码 UTF-8：
+segments 给出每段中各镜的秒数，例如 [[7]] 表示一段、一个 7 秒镜头。依序写同样数量的镜头。用写文件工具写 board.json，编码 UTF-8：
 {"script":"完整剧本","shots":[{"title":"镜头名称","visual":"画面动作","camera":"景别与运镜","line":"台词或旁白，可留空","prompt":"中文动态画面提示，不写图号","images":[1,2]}]}。
 images 是该镜使用的素材编号（从 1 开始）。给每镜选合适的图，让全部所选素材至少出现一次。控制台词长度以便在本镜时长内说完。
 若 locked-board.json 已存在，分镜已用于生成，继续同一份分镜。依序在当前工作目录用 shell 工具单独执行以下各段命令，在本会话中展示进度和必要的工具确认。每条只处理指定的一段，逐段等待完成，不并发执行或包成循环。
 COMMANDS
 恢复任务时，跳过已有 part-NN/result.json 的段；若所有段已下载但尚无完整成片，运行最后一段的命令继续本地合成。
 若超时，检查 progress.json、error.json 与对应 part-NN/result.json，再继续同一段。若命令报告分镜格式错误且尚未锁定，先修正 board.json。
-最后一段会自动剪辑、拼接、导出 MP4 和 SRT，并写回 result.json。以实际文件结果为准。"""
+最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。"""
 
 
 def storyboard(meta, raw, run_id):
@@ -145,6 +145,20 @@ def worker_lock(folder):
 def progress(folder, message, part=None):
     wan_tool.ensure_job_exists(folder)
     wan_tool.atomic_json(folder / "progress.json", {"message": message, "part": part})
+
+
+def status_message(folder, progress):
+    message = str(progress.get("message", "正在制作完整视频"))[:300]
+    part = progress.get("part")
+    if type(part) is int and message.startswith("万相视频 · "):
+        try:
+            status = read(folder / f"part-{part:02}/progress.json").get("status")
+        except FileNotFoundError:
+            return message
+        stage = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频"}.get(status)
+        if stage:
+            return message.replace("万相视频", stage, 1)
+    return message
 
 
 def clip_file(folder, shot):

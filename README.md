@@ -54,6 +54,8 @@ Windows 版使用系统信任的证书验证百炼连接。升级前已在旧终
 
 运行 `python app.py` 打开桌面窗口。运行 `python app.py --serve --port 8765` 可在本机浏览器中测试同一界面。使用 `--data-dir` 指定独立项目目录。前端使用原生 JavaScript 模块，直接修改 web 目录即可。模型交互逻辑位于 studio/agent.py 和 studio/wan_tool.py。
 
+Windows 桌面版使用 `python -m PyInstaller desktop.spec` 打包到 dist。用这份配置构建的程序会在启动时解包 Python 模块，后续更新 EXE 时可以继续完成当前导出。运行 `python tests/check_packaged_update.py "dist/映格分镜工作台.exe"` 可用本地测试视频验证这一场景。
+
 示例的四张画面位于 web/demo。它们来自内置图像生成工具制作的同一张四格摄影分镜。分镜描述和各镜头提示词也保存在样例项目中。
 
 <details><summary>样例参考图与原始图像生成提示词</summary>

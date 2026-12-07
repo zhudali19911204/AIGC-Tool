@@ -76,6 +76,20 @@ class QuickFilmTests(unittest.TestCase):
         self.assertEqual(archived.status_code, 409)
         self.assertEqual(len(self.store.list_projects()), 2)
 
+    def test_task_list_tracks_cloud_segment_then_local_export(self):
+        result, _ = self.start()
+        folder = self.root / "runs" / result["id"]
+        part = folder / "part-01"
+        part.mkdir()
+        jobs_url = f"/api/projects/{result['project']}/jobs"
+        quickfilm.progress(folder, "万相视频 · 第 1 / 2 段", 1)
+        self.assertEqual(self.client.get(jobs_url).json[0]["message"], "万相视频 · 第 1 / 2 段")
+        for state, stage in (("PENDING", "百炼正在排队"), ("RUNNING", "万相正在生成"), ("SUCCEEDED", "正在下载视频")):
+            wan_tool.atomic_json(part / "progress.json", {"status": state})
+            self.assertEqual(self.client.get(jobs_url).json[0]["message"], stage + " · 第 1 / 2 段")
+        quickfilm.progress(folder, "正在剪出镜头 1 / 6")
+        self.assertEqual(self.client.get(jobs_url).json[0]["message"], "正在剪出镜头 1 / 6")
+
     def test_plan_is_validated_before_paid_video_and_pins_selection(self):
         result, _ = self.start()
         folder = self.root / "runs" / result["id"]

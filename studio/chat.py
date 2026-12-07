@@ -1,16 +1,21 @@
 """A task's interactive Qwen Code session over ACP stdio."""
 import copy
 import json
+import os
 import re
 import subprocess
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from queue import SimpleQueue
 
 from .store import Problem
 from .vision import prompt_attachments
 from .wan_tool import atomic_json
+
+
+PROMPT_WRITE_TIMEOUT = 45
 
 
 def transcript(folder):
@@ -53,8 +58,12 @@ class Conversation:
         self.failure = ""
         self.idle_timer = None
         self.startup_timer = None
+        self.outbox = None
+        self.delivery_timer = None
 
     def start(self):
+        self.outbox = SimpleQueue()
+        threading.Thread(target=self._send_packets, daemon=True).start()
         threading.Thread(target=self._drain_errors, daemon=True).start()
         threading.Thread(target=self._read, daemon=True).start()
         with self.lock:
@@ -82,12 +91,60 @@ class Conversation:
             for line in stream:
                 self.stderr.append(self._clean(line.strip())[:350])
 
-    def _write(self, packet):
+    def _write_packet(self, packet):
         try:
             self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", **packet}, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError) as exc:
             raise Problem("会话连接已关闭，可以重新连接。", 409) from exc
+
+    def _send_packets(self):
+        # Qwen can send notifications while accepting a large prompt. Keep stdout draining.
+        failure = None
+        try:
+            for packet, timer in iter(self.outbox.get, None):
+                try:
+                    if self.phase != "offline" or packet.get("method") != "session/prompt":
+                        self._write_packet(packet)
+                finally:
+                    if timer:
+                        timer.cancel()
+        except Problem as exc:
+            failure = str(exc)
+        finally:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        if failure:
+            with self.lock:
+                if self.phase != "offline":
+                    self.failure = failure
+                    self._add("system", failure)
+                    self.stop()
+
+    def _write(self, packet):
+        if self.outbox is None:
+            self._write_packet(packet)
+            return
+        timer = None
+        if packet.get("method") == "session/prompt":
+            timer = threading.Timer(PROMPT_WRITE_TIMEOUT, self._delivery_timeout, args=(packet["id"],))
+            timer.daemon = True
+            self.delivery_timer = timer
+            timer.start()
+        self.outbox.put((packet, timer))
+
+    @property
+    def sending(self):
+        return self.phase == "responding" and self.delivery_timer is not None and not self.delivery_timer.finished.is_set()
+
+    def _delivery_timeout(self, ident):
+        with self.lock:
+            if self.phase != "offline" and self.requests.get(ident) == "session/prompt" and not self.delivery_timer.finished.is_set():
+                self.failure = "发送创作资料超时，连接已暂停。可在任务列表继续原任务。"
+                self._add("system", self.failure)
+                self.stop()
 
     def _request(self, method, params):
         self.serial += 1
@@ -162,8 +219,16 @@ class Conversation:
     def _response(self, method, message):
         result = message.get("result") or {}
         error = message.get("error")
+        cwd = {"cwd": str(self.folder), "mcpServers": []}
         if error:
             detail = self._clean(error.get("message", "会话请求失败"))
+            if (method == "session/load" and "not found" in detail.lower()
+                    and not any(m.get("role") in ("assistant", "tool", "action") for m in self.messages)):
+                # The outgoing prompt is saved locally even if Qwen never received it.
+                self.session = None
+                self.skip_replay = False
+                self._request("session/new", cwd)
+                return
             if method == "session/prompt":
                 self.failure = detail
                 self._add("system", detail)
@@ -171,11 +236,10 @@ class Conversation:
                 return
             if method != "session/list":
                 raise Problem(detail)
-        cwd = {"cwd": str(self.folder), "mcpServers": []}
         if method == "initialize":
             self.can_send_images = bool(result.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"))
-            if self.session:
-                self.skip_replay = bool(self.messages)
+            if self.session and any(m.get("role") != "system" for m in self.messages):
+                self.skip_replay = True
                 self._request("session/load", {**cwd, "sessionId": self.session})
             elif self.find_previous:
                 self._request("session/list", {"cwd": str(self.folder)})
@@ -300,7 +364,7 @@ class Conversation:
     def snapshot(self):
         with self.lock:
             return {"messages": copy.deepcopy(self.messages), "permissions": copy.deepcopy(list(self.pending.values())),
-                    "phase": self.phase, "version": self.version, "failure": self.failure}
+                    "phase": "sending" if self.sending else self.phase, "version": self.version, "failure": self.failure}
 
     def stop(self):
         with self.lock:
@@ -317,14 +381,28 @@ class Conversation:
                 self.idle_timer.cancel()
             if self.startup_timer:
                 self.startup_timer.cancel()
-            try:
-                self.proc.stdin.close()
-            except OSError:
-                pass
+            if self.delivery_timer:
+                self.delivery_timer.cancel()
+            if self.outbox is not None:
+                self.outbox.put(None)
+            else:
+                try:
+                    self.proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
             try:
                 self.proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                self.proc.terminate()
+                if os.name == "nt" and self.proc.poll() is None:
+                    # The Windows CLI can have a second Node process holding the same pipes.
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if self.proc.poll() is None:
+                    self.proc.kill()
                 self.proc.wait(timeout=5)
             finally:
                 self._changed(True)

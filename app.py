@@ -11,9 +11,10 @@ from pathlib import Path
 FROZEN = getattr(sys, "frozen", False)
 RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 INSTALL = Path(sys.executable).parent if FROZEN else RESOURCES
-for library in (".runtime/native", ".runtime/python"):
-    if (INSTALL / library).is_dir():
-        sys.path.insert(0, str(INSTALL / library))
+if not FROZEN:
+    for library in (".runtime/native", ".runtime/python"):
+        if (INSTALL / library).is_dir():
+            sys.path.insert(0, str(INSTALL / library))
 
 if __name__ == "__main__" and "--wan-worker" in sys.argv:
     from studio.wan_tool import main

@@ -382,13 +382,16 @@ class Agent:
                 raise
 
     def chat(self, jid):
-        if self.store.job(jid)["kind"] == "export":
+        job = self.store.job(jid)
+        if job["kind"] == "export":
             raise Problem("本地导出没有创作对话。", 404)
         with self.lock:
-            if jid in self.sessions:
-                return self.sessions[jid].snapshot()
+            session = self.sessions.get(jid)
+            if session and session.phase != "offline":
+                return session.snapshot()
             saved = transcript(self.store.root / "runs" / jid)
-            return dict(messages=saved["messages"], permissions=[], phase="offline", version=0, failure="")
+            phase = "elsewhere" if process_alive(job["chat_owner"]) else "offline"
+            return dict(messages=saved["messages"], permissions=[], phase=phase, version=0, failure="")
 
     def active_session(self, jid):
         with self.lock:
@@ -440,6 +443,8 @@ class Agent:
         folder = self.store.root / "runs" / jid
         with self.lock:
             session = self.sessions.get(jid)
+            if session and job["chat_owner"] and session.proc.pid != job["chat_owner"]:
+                session = None
             result = folder / "result.json"
             error = folder / "error.json"
             if not result.is_file():
@@ -452,19 +457,21 @@ class Agent:
                 elif session and (session.phase == "offline" or session.failure):
                     if job["status"] == "running":
                         self.store.set_job(jid, "paused", session.failure or "会话已暂停，可以继续对话。", expected="running")
-                elif not session and job["owner"] and not process_alive(job["owner"]):
+                elif not session and job["owner"] and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
                     if job["status"] == "running":
                         self.store.set_job(jid, "paused", "上次会话已关闭，可以继续同一任务。", expected="running")
                 else:
                     label = None
                     if session and session.pending:
                         label = "等待你在对话中确认"
+                    elif session and session.sending:
+                        label = "正在发送创作资料"
                     elif (folder / "progress.json").is_file():
                         progress = read_json(folder / "progress.json")
                         label = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频",
                                  "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图"}.get(progress.get("status"))
                         if job["kind"] == "quick":
-                            label = str(progress.get("message", "正在制作完整视频"))[:300]
+                            label = quickfilm.status_message(folder, progress)
                     elif session:
                         label = {"responding": "正在回复", "idle": "等待你的回复"}.get(session.phase)
                         if job["kind"] == "quick" and session.phase == "responding":

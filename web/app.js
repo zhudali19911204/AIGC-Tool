@@ -12,10 +12,12 @@ const tc=n=>pad(Math.floor(n/60))+":"+pad(Math.floor(n)%60);
 const session=$('meta[name="studio-session"]').content;
 const S={p:null,projects:[],sid:null,page:"board",tab:"shot",jobs:[],cfg:{},time:0,playing:false,muted:false};
 const projectPages=["board","brief","chat","jobs"];
-let dirty={},saving=null,saveTimer,toastTimer,frame,lastTick,stageKey="",polling=false,jobSignature="";
+let dirty={},formatEdits={},saving=null,saveTimer,toastTimer,frame,lastTick,stageKey="",polling=false,jobSignature="";
 let pendingRemoval=[], projectLoad=0, jobsVersion=0;
 const total=()=>S.p?.shots.reduce((v,s)=>v+s.duration,0)||0;
 const shot=()=>S.p?.shots.find(s=>s.id===S.sid);
+const hasEdits=()=>Object.keys(dirty).length>0||Object.keys(formatEdits).length>0;
+const shotSpecs=s=>`Wan 3.0 · ${s.duration} 秒 · ${S.p.quality}`;
 const chosen=s=>s?.takes.find(v=>v.id===s.selected);
 const previewImage=s=>s?.reference||S.p?.shotAssets?.[s?.assetIds?.[0]]?.file;
 const startOf=id=>{let t=0;for(const s of S.p.shots){if(s.id===id)break;t+=s.duration}return t};
@@ -67,7 +69,7 @@ const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,pro
 function setProject(p,sid=null){
   taskChat.leave();
   pause();clearTimeout(saveTimer);S.p=p;S.sid=p?.shots.find(s=>s.id===sid)?.id||p?.shots[0]?.id||null;
-  S.time=S.sid?startOf(S.sid):0;dirty={};stageKey="";S.tab="shot";
+  S.time=S.sid?startOf(S.sid):0;dirty={};formatEdits={};stageKey="";S.tab="shot";
   if(p)localStorage.setItem("studio-project",p.id);else localStorage.removeItem("studio-project");
   render();
 }
@@ -85,6 +87,11 @@ async function loadProject(id){
     return false;
   }
   if(load!==projectLoad)return false;
+  if(saving||hasEdits()){
+    await flush();
+    if(load!==projectLoad)return false;
+  }
+  if(S.p?.id===id&&S.p.revision>project.revision)project=S.p;
   S.jobs=[];jobSignature="";setProject(project);await poll();return true;
 }
 async function listProjects(){S.projects=await api("/api/projects");quick.checkProjects(S.projects);renderNav()}
@@ -152,7 +159,13 @@ function header(){
   if(!S.p)return;
   const wide=S.p.ratio==="9:16"||S.p.ratio==="3:4"?"竖屏":S.p.ratio==="1:1"?"方形":"横屏";
   $("#project-meta").innerHTML=[[icon("ratio"),S.p.ratio+" "+wide],[icon("monitor"),S.p.quality],[icon("film"),S.p.shots.length+" 个镜头"],[icon("clock"),total()+" 秒"]].map(([i,v])=>"<span>"+i+esc(v)+"</span>").join("");
-  $("#monitor-format").textContent=S.p.quality+"  /  "+S.p.ratio;
+  const form=$("#board-format");
+  if(!form.elements.length)form.innerHTML=formatFields(S.p);
+  form.elements.ratio.value=S.p.ratio;form.elements.quality.value=S.p.quality;
+  const [width,height]=S.p.ratio.split(":").map(Number);
+  $("#preview-frame").style.setProperty("--frame-aspect",width/height);
+  const spec=$("#shot-specs"),s=shot();
+  if(spec&&s)spec.textContent=shotSpecs(s);
 }
 function render(){
   renderNav();header();
@@ -177,13 +190,13 @@ function timeline(){
   }).join("")||'<span class="empty-strip">添加第一个镜头，或从创作简报生成分镜。</span>';
 }
 function stage(){
-  const s=shot(),v=chosen(s),ref=previewImage(s),key=[s?.id,ref,v?.id,S.p.ratio].join("|");
+  const s=shot(),v=chosen(s),ref=previewImage(s),key=[s?.id,ref,v?.id].join("|");
   if(stageKey===key)return;stageKey=key;
   let media="";
   if(v)media=`<video id="screen-video" src="${url(v.file)}" playsinline preload="metadata"></video>`;
   else if(ref)media=`<img src="${url(ref)}" alt="${esc(s.title)}的参考画面">`;
   const ix=S.p.shots.findIndex(s=>s.id===S.sid)+1;
-  $("#stage").innerHTML=(media?`<div class="frame-media">${media}</div>`:`<div class="empty-stage">${icon("image")}<div>${s?"添加参考图或生成视频":"还没有分镜"}</div></div>`)+(s?`<div class="stage-tag"><span class="stage-no">SHOT ${pad(ix)}</span><span>·</span>${v?"视频版本":"分镜预演"}</div>`:"");
+  $("#preview-frame").innerHTML=(media?`<div class="frame-media">${media}</div>`:`<div class="empty-stage">${icon("image")}<div>${s?"添加参考图或生成视频":"还没有分镜"}</div></div>`)+(s?`<div class="stage-tag"><span class="stage-no">SHOT ${pad(ix)}</span><span>·</span>${v?"视频版本":"分镜预演"}</div>`:"");
   const video=$("#screen-video");
   if(video){video.muted=S.muted;video.addEventListener("loadedmetadata",()=>{video.currentTime=Math.max(0,Math.min(S.time-startOf(s.id),video.duration||0));if(S.playing)video.play().catch(()=>{});},{once:true});}
 }
@@ -242,30 +255,46 @@ function inspector(){
     }).join("");
     fields=button("upload-video","导入本地 MP4","light wide","plus")+'<div class="versions">'+(versions||'<div class="empty">此镜头还没有视频版本。</div>')+"</div>";
   }
-  $("#inspector").innerHTML=`<div class="inspector-body"><div class="tabs">${tabs}</div>${fields}<div class="title-row"><strong>镜头操作</strong><div class="shot-tools">${mini("move-left","镜头向前","left",idx===0?"disabled":"")}${mini("move-right","镜头向后","right",idx===S.p.shots.length-1?"disabled":"")}${mini("delete","删除镜头","trash")}</div></div><div class="inspector-foot">${button("generate","生成此镜头","accent wide","spark")}<span class="secondary">Wan 3.0 · ${s.duration} 秒 · ${S.p.quality}</span></div></div>`;
+  $("#inspector").innerHTML=`<div class="inspector-body"><div class="tabs">${tabs}</div>${fields}<div class="title-row"><strong>镜头操作</strong><div class="shot-tools">${mini("move-left","镜头向前","left",idx===0?"disabled":"")}${mini("move-right","镜头向后","right",idx===S.p.shots.length-1?"disabled":"")}${mini("delete","删除镜头","trash")}</div></div><div class="inspector-foot">${button("generate","生成此镜头","accent wide","spark")}<span class="secondary" id="shot-specs">${shotSpecs(s)}</span></div></div>`;
 }
 async function flush(){
   clearTimeout(saveTimer);
-  if(saving)await saving;
-  if(!Object.keys(dirty).length)return;
-  const d=dirty,pid=S.p.id,sid=S.sid;dirty={};
-  saving=(async()=>{
+  if(!saving&&hasEdits())saving=saveEdits().finally(()=>{saving=null});
+  return saving;
+}
+async function saveEdits(){
+  while(hasEdits()&&S.p){
+    const pid=S.p.id,isFormat=Object.keys(formatEdits).length>0;
+    const edits=isFormat?formatEdits:dirty;
+    const path=isFormat?root():root()+"/shots/"+S.sid;
+    if(isFormat)formatEdits={};else dirty={};
     try{
-      const path="/api/projects/"+pid+"/shots/"+sid;
       let p;
-      try{p=await api(path,"PATCH",{...d,revision:S.p.revision})}
+      try{p=await api(path,"PATCH",{...edits,revision:S.p.revision})}
       catch(err){
         if(err.status!==409)throw err;
         const current=await api("/api/projects/"+pid);
-        p=await api(path,"PATCH",{...d,revision:current.revision});
+        p=await api(path,"PATCH",{...edits,revision:current.revision});
       }
-      if(S.p?.id===pid){S.p=p;header();timeline();updateTransport();}
-      status(Object.keys(dirty).length?"正在编辑":"已保存到本机");
-    }catch(err){if(S.p?.id===pid){dirty={...d,...dirty};status("修改待保存");}throw err;}
-  })();
-  try{await saving}finally{saving=null}
-  if(Object.keys(dirty).length)await flush();
+      if(S.p?.id!==pid)return;
+      S.p=Object.assign(p,formatEdits);header();
+      if(!isFormat){timeline();updateTransport();}
+      status(hasEdits()?"正在保存":"已保存到本机");
+    }catch(err){
+      if(S.p?.id===pid){
+        if(isFormat)formatEdits={...edits,...formatEdits};else dirty={...edits,...dirty};
+        status("修改待保存");
+      }
+      throw err;
+    }
+  }
 }
+$("#board-format").addEventListener("change",event=>{
+  const {name,value}=event.target;
+  if(!S.p||!["ratio","quality"].includes(name))return;
+  formatEdits[name]=value;S.p[name]=value;
+  header();status("正在保存");flush().catch(fail);
+});
 document.addEventListener("input",event=>{
   const el=event.target;
   if(el.matches("#inspector [data-field]")){
@@ -277,12 +306,15 @@ document.addEventListener("input",event=>{
 $("#scrub").addEventListener("input",async e=>{
   const value=Number(e.target.value);try{await flush();pause();seek(value);const v=$("#screen-video");if(v&&Number.isFinite(v.duration))v.currentTime=Math.min(v.duration,value-startOf(S.sid));}catch(err){fail(err)}
 });
+function formatFields(p){
+  return field("画幅",`<select name="ratio">${options(["16:9","9:16","1:1","4:3","3:4","21:9"],p.ratio)}</select>`)+
+    field("分辨率",`<select name="quality">${options(["480P","720P","1080P"],p.quality)}</select>`);
+}
 function projectForm(p){
   return field("项目名称",`<input name="name" maxlength="100" required value="${esc(p.name)}">`)+
     field("创作简报",`<textarea name="brief" rows="4" maxlength="12000" placeholder="拍什么、给谁看、希望观众记住什么">${esc(p.brief)}</textarea>`)+
     field("视觉风格",`<input name="style" maxlength="400" value="${esc(p.style)}" placeholder="如：写实、暖色、浅景深">`)+
-    '<div class="field-grid">'+field("画幅",`<select name="ratio">${options(["16:9","9:16","1:1","4:3","3:4","21:9"],p.ratio)}</select>`)+
-    field("分辨率",`<select name="quality">${options(["480P","720P","1080P"],p.quality)}</select>`)+"</div>"+
+    '<div class="field-grid">'+formatFields(p)+"</div>"+
     field("目标片长（秒）",`<input type="number" name="target" value="${p.target}" min="2" max="600" required>`);
 }
 function readForm(selector){const form=$(selector);if(!form.reportValidity())throw Error("请检查项目名称和目标时长。");const d=Object.fromEntries(new FormData(form));return {...d,target:Number(d.target)}}
@@ -361,10 +393,10 @@ async function poll(){
     if(sig!==jobSignature){
       S.jobs=jobs;renderNav();
       if(jobs.some(j=>j.status==="done"&&["video","rough","quick"].includes(j.kind))){
-        if(Object.keys(dirty).length||saving)return;
+        if(hasEdits()||saving)return;
         const p=await api("/api/projects/"+pid);
-        if(!current()||Object.keys(dirty).length||saving)return;
-        if(p.revision!==S.p.revision){S.p=p;if(!S.sid&&p.shots.length)S.sid=p.shots[0].id;header();if(S.page==="board"){stage();timeline();inspector();}}
+        if(!current()||hasEdits()||saving)return;
+        if(p.revision>S.p.revision){S.p=p;if(!S.sid&&p.shots.length)S.sid=p.shots[0].id;header();if(S.page==="board"){stage();timeline();inspector();}}
       }
       jobSignature=sig;
       if(S.page==="jobs")jobsPage();
@@ -523,7 +555,7 @@ $("#strip").addEventListener("dragover",e=>{if(dragId){e.preventDefault();e.targ
 $("#strip").addEventListener("dragleave",e=>e.target.closest(".shot-card")?.classList.remove("drag-over"));
 $("#strip").addEventListener("drop",async e=>{e.preventDefault();const id=e.target.closest(".shot-card")?.dataset.id;if(id&&dragId&&id!==dragId){const ids=S.p.shots.map(s=>s.id);const at=ids.indexOf(id);ids.splice(ids.indexOf(dragId),1);ids.splice(at,0,dragId);try{await reorder(ids)}catch(err){fail(err)}}dragId=null});
 $("#strip").addEventListener("dragend",()=>{dragId=null;document.querySelectorAll(".drag-over").forEach(e=>e.classList.remove("drag-over"))});
-window.addEventListener("beforeunload",e=>{if(Object.keys(dirty).length||saving){e.preventDefault();e.returnValue=""}});
+window.addEventListener("beforeunload",e=>{if(hasEdits()||saving){e.preventDefault();e.returnValue=""}});
 async function boot(){
   paintIcons();[S.projects,S.cfg]=await Promise.all([api("/api/projects"),api("/api/settings")]);
   const id=localStorage.getItem("studio-project");

@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const roles = {user:"你", assistant:"创作助手", system:"会话提示", action:"你的确认"};
-const states = {starting:"正在连接", responding:"正在回复", stopping:"正在停止", idle:"可以继续对话", offline:"可继续对话"};
+const states = {starting:"正在连接", sending:"正在发送创作资料", responding:"正在回复", stopping:"正在停止", idle:"可以继续对话", offline:"可继续对话", elsewhere:"任务正在另一个工作台窗口运行，请在该窗口继续对话"};
 const toolStates = {pending:"等待", in_progress:"进行中", completed:"完成", failed:"失败"};
 const choices = {proceed_once:"允许一次", cancel:"拒绝", proceed_always:"总是允许"};
 
@@ -11,12 +11,12 @@ export function createChat(api, esc, report, onRemoved) {
   const drafts = new Map();
 
   function controls() {
-    const busy = ["starting","responding","stopping"].includes(state?.phase);
+    const busy = ["starting","sending","responding","stopping","elsewhere"].includes(state?.phase);
     $("#chat-state").textContent = job?.status === "closed" ? "已关闭" :
       state?.permissions.length ? "等待你的确认" : states[state?.phase] || "正在连接";
     $("#chat-form").hidden = job?.status === "closed";
     $("#chat-send").disabled = posting || !state || busy || !input.value.trim();
-    $("#chat-stop").hidden = !["responding","stopping"].includes(state?.phase);
+    $("#chat-stop").hidden = !["sending","responding","stopping"].includes(state?.phase);
     $("#chat-stop").disabled = posting || state?.phase === "stopping";
   }
 
