@@ -13,7 +13,7 @@ export function mountVersionPicker(container, shots, previous, {esc, url, icon})
       const label = `镜头 ${index + 1} ${shot.title}`;
       const controls = shot.takes.length ?
         `<select data-shot-version="${esc(shot.id)}" aria-label="${esc(label)}的视频版本">
-          ${selected ? "" : '<option value="" selected disabled>请选择版本</option>'}${options}</select>
+          ${options}<option value="" ${selected?"":"selected"}>AI 剪辑时跳过</option></select>
          <button type="button" class="text-btn" data-preview-take aria-expanded="false" aria-label="试看${esc(label)}">${icon("play")}试看</button>` :
         `<span class="assembly-missing">暂无视频版本</span>
          <button type="button" class="text-btn" data-do="assembly-import" data-id="${esc(shot.id)}">导入 MP4</button>`;
@@ -60,6 +60,9 @@ export function mountVersionPicker(container, shots, previous, {esc, url, icon})
   container.addEventListener("change", event => {
     if (!event.target.matches("select")) return;
     const row = event.target.closest("li");
-    if (row.querySelector("video")) preview(row, event.target.value);
+    if(row.querySelector("video")){
+      if(event.target.value)preview(row,event.target.value);
+      else {row.querySelector("video").pause();row.querySelector("video").remove();row.querySelector("[data-preview-take]").setAttribute("aria-expanded","false");}
+    }
   });
 }

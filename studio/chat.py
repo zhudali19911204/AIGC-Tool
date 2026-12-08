@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 from queue import SimpleQueue
 
+from .assets import board_shot_assets
 from .store import Problem
 from .vision import pending_part, prompt_attachments, visual_turns
 from .wan_tool import atomic_json
@@ -46,6 +47,7 @@ class Conversation:
         self.shot_prompt = shot_prompt
         self.can_send_images = self.sent_visual_context = False
         self.visual_queue = []
+        self.board_assets_to_check = None
         self.quick_job = False
         self.sent_part = None
         self.on_close = on_close
@@ -235,6 +237,7 @@ class Conversation:
             if method == "session/prompt":
                 self.failure = detail
                 self.visual_queue.clear()
+                self.board_assets_to_check = None
                 self.sent_visual_context = False
                 self._add("system", detail)
                 self._idle()
@@ -275,9 +278,12 @@ class Conversation:
             self._idle()
             if reason != "end_turn":
                 self.visual_queue.clear()
+                self.board_assets_to_check = None
                 self.sent_visual_context = False
             elif self.visual_queue:
                 self._send_blocks(self.visual_queue.pop(0))
+            elif self.board_assets_to_check:
+                self._check_board_assets()
             elif self.quick_job:
                 stage = pending_part(self.folder)
                 if stage and stage != self.sent_part:
@@ -286,6 +292,27 @@ class Conversation:
                     except (Problem, OSError, ValueError) as exc:
                         self.failure = str(exc)
                         self._add("system", self.failure)
+
+    def _check_board_assets(self):
+        # One correction in the same user-started generation. Never open a new session to retry.
+        assets, self.board_assets_to_check = self.board_assets_to_check, None
+        try:
+            with (self.folder / "result.json").open("rb") as stream:
+                raw = stream.read(2_000_001)
+            if len(raw) > 2_000_000:
+                return
+            draft = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(draft, dict) or not isinstance(draft.get("script"), str):
+                return
+            shots = draft.get("shots")
+            if not isinstance(shots, list) or not all(isinstance(s, dict) for s in shots):
+                return
+            board_shot_assets(assets, draft["script"], shots, require_all=True)
+        except Problem as exc:
+            self._add("system", "正在请创作助手补全剧本和分镜中的资产引用。")
+            self._send_blocks([{"type":"text", "text":f"工作台核对了本轮 result.json。{exc}\n请依据已收到的全部资产图，保留目标总时长和已有剧情，补全出场与分镜后将完整草案写回 result.json。"}])
+        except (OSError, ValueError):
+            return  # The normal result importer reports unreadable or incomplete files.
 
     def _idle(self):
         if self.startup_timer:
@@ -355,7 +382,11 @@ class Conversation:
                 elif self.quick_job:
                     text = f"生成完整视频 · 已附 {count} 张人物与场景素材"
                 elif data.get("kind") == "board":
-                    text = f"生成剧本与分镜 · 已附 {count} 张资产图"
+                    if data.get("requireAllAssets"):
+                        self.board_assets_to_check = data["assets"]
+                    text = f"生成剧本与分镜 · 已附 {len(data['assets'])} 张资产图"
+                elif data.get("kind") == "autocut":
+                    text = f"AI 自动剪辑 · 已附 {len(data['sources'])} 段素材的画面与时间码"
                 elif data.get("previousShots"):
                     shots = data["previousShots"]
                     text = f"参考前 {len(shots)} 镜 · {sum(bool(s.get('file')) for s in shots)} 个视频版本 · " + ("生成此镜头" if data.get("kind") == "video" else "生成提示词")
@@ -390,6 +421,7 @@ class Conversation:
         with self.lock:
             if self.phase != "responding":
                 return
+            self.board_assets_to_check = None
             self._write({"method": "session/cancel", "params": {"sessionId": self.session}})
             for item in self.pending.values():
                 self._write({"id": item["id"], "result": {"outcome": {"outcome": "cancelled"}}})

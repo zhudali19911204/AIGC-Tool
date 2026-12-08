@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import io
+import json
 import os
 import secrets
 import shutil
@@ -37,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import export, history, quickfilm, voice_profiles, wan_cast
+from studio import autocut, export, history, quickfilm, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -366,7 +367,7 @@ def create_app(data_dir):
     def start_job(pid):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
-                           d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"))
+                           d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -375,7 +376,11 @@ def create_app(data_dir):
         for j in reversed(store.jobs(pid)):
             agent.sync(j)
         agent.cleanup_reference_files()
-        return jsonify(store.jobs(pid))
+        rows = store.jobs(pid)
+        for job in rows:
+            if job["kind"] == "autocut":
+                job["result"] = None  # The editor fetches the complete timeline when opened.
+        return jsonify(rows)
 
     @app.get("/api/history")
     def task_history():
@@ -472,17 +477,44 @@ def create_app(data_dir):
     def adopt(jid):
         return jsonify(agent.adopt(jid))
 
+    @app.route("/api/jobs/<jid>/edit-plan", methods=["GET","PATCH"])
+    def edit_plan(jid):
+        writing = request.method == "PATCH"
+        notice = autocut.refresh_result(store, jid)
+        with store.db(write=writing) as con:
+            pid, plan = autocut.saved(con, jid)
+            if writing:
+                d = body()
+                autocut.check_version(plan, d.get("version"))
+                clips = autocut.clips_for(plan["sources"], d.get("clips"))
+                if clips != plan["clips"]:
+                    if clips != plan.get("dialogueClips"):
+                        plan["manualClips"] = clips
+                    plan.update(clips=clips, version=plan["version"]+1)
+                    con.execute("UPDATE jobs SET result=?,message=? WHERE id=?",
+                                (json.dumps(plan, ensure_ascii=False), f"剪辑方案 V{plan['version']} 已保存", jid))
+            return jsonify(project=pid, plan=plan, notice=notice)
+
     @app.post("/api/projects/<pid>/assemble", defaults={"assembly": True})
     @app.post("/api/projects/<pid>/export")
     def export_video(pid, assembly=False):
         d = body()
         mode = d.get("mode", "film")
         versions = None
+        if "editJob" in d:
+            if not assembly or mode != "film" or "versions" in d:
+                raise Problem("请从 AI 剪辑方案导出成片。")
+            autocut.refresh_result(store, d["editJob"], pid)
         with store.db(write=True) as con:
             p = store.get(con, pid)
             if "revision" in d and p["revision"] != d["revision"]:
                 raise Problem("项目已更新，请核对最新的分镜和音轨后再导出。", 409)
-            if assembly or "versions" in d:
+            if "editJob" in d:
+                _, plan = autocut.saved(con, d["editJob"], pid)
+                autocut.check_version(plan, d.get("planVersion"))
+                versions = autocut.apply(p, plan, store.asset)
+                d = {**plan["mix"], **d}
+            elif assembly or "versions" in d:
                 if mode != "film":
                     raise Problem("版本选择仅用于合成成片。")
                 versions = export.select_versions(p, d.get("versions"), store.asset)
@@ -491,13 +523,17 @@ def create_app(data_dir):
             if source not in ("file", "shots"):
                 raise Problem("请选择分镜配音或整段旁白。")
             p["narrationSource"] = source
+            if ("editJob" in d and source == "shots" and isinstance(d.get("audioMix"), dict)
+                    and not any(export.shot_voice(s) for s in p["shots"])):
+                d["audioMix"] = {**d["audioMix"], "narration":0}
             levels = export.audio_levels(p, d, store.asset)
             scratch = export.pin_preview_assets(store, p) if mode == "preview" else None
         jid = None
         try:
+            remember_mix = "audioMix" in d and "editJob" not in d
             jid = store.add_job(pid, None, "export", "正在准备分镜合成" if versions else "正在准备本地导出",
-                                expected=p["revision"], export_mix=levels if "audioMix" in d else None,
-                                narration_source=d.get("narrationSource"))
+                                expected=p["revision"], export_mix=levels if remember_mix else None,
+                                narration_source=d.get("narrationSource") if remember_mix else None)
             threading.Thread(target=export.render,
                              args=(store, p, jid, mode, bool(d.get("captions"))),
                              kwargs={"scratch": scratch, "versions": versions, "levels": levels}, daemon=True).start()

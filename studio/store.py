@@ -113,11 +113,11 @@ def new_project(fields):
     return edit_project(p, fields)
 
 
-def selected_assets(con, ids, retained=()):
+def selected_assets(con, ids, retained=(), *, max_count=10):
     if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
         raise Problem("请选择有效的资产图，每张只需添加一次。")
-    if len(ids) > 10:
-        raise Problem("人物和场景合计最多可选 10 张资产图。")
+    if max_count is not None and len(ids) > max_count:
+        raise Problem(f"人物和场景合计最多可选 {max_count} 张资产图。")
     rows = {r["id"]: dict(r) for r in con.execute(
         "SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
     if any(i not in rows or (rows[i]["archived"] and i not in retained) for i in ids):
@@ -127,7 +127,7 @@ def selected_assets(con, ids, retained=()):
 
 def edit_brief(con, project, fields):
     if "briefAssetIds" in fields:
-        rows = selected_assets(con, fields["briefAssetIds"], project.get("briefAssetIds", []))
+        rows = selected_assets(con, fields["briefAssetIds"], project.get("briefAssetIds", []), max_count=None)
         project["briefAssetIds"] = [r["id"] for r in rows]
         project["shotAssets"] = {**project.get("shotAssets", {}), **{r["id"]: r for r in rows}}
     return edit_project(project, fields)
@@ -390,7 +390,7 @@ class Store:
             if kind in ("music", "speech"):
                 self.check_audio_job(con, pid, sid, kind)
             if brief_assets:
-                selected_assets(con, brief_assets, project["briefAssetIds"])
+                selected_assets(con, brief_assets, project["briefAssetIds"], max_count=None)
             if line_changes:
                 for shot_id, line in line_changes.items():
                     shot_by_id(project, shot_id)["line"] = line

@@ -40,15 +40,17 @@ def dimensions(ratio, quality):
 
 
 def timestamp(seconds):
-    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02},000"
+    seconds, millis = divmod(round(seconds * 1000), 1000)
+    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02},{millis:03}"
 
 
 def srt(shots):
     entries, time = [], 0
     for s in shots:
         end = time + s["duration"]
-        if s["line"]:
-            entries.append(f"{len(entries)+1}\n{timestamp(time)} --> {timestamp(end)}\n{s['line']}\n")
+        caption = s.get("cutCaption", s["line"])
+        if caption:
+            entries.append(f"{len(entries)+1}\n{timestamp(time)} --> {timestamp(end)}\n{caption}\n")
         time = end
     return "\n".join(entries)
 
@@ -227,6 +229,8 @@ def compose(project, dest, path_for, report, captions, narration=None, scratch=N
                 src = path_for(take["file"])
                 probe = command([exe, "-hide_banner", "-i", str(src)], check=False)
                 audio = "Audio:" in probe.stderr
+                if shot.get("cutStart"):
+                    args += ["-ss", str(shot["cutStart"])]
                 args += ["-i", str(src)]
             else:
                 src = path_for(ref) if ref else tmp / "slate.png"
@@ -241,8 +245,9 @@ def compose(project, dest, path_for, report, captions, narration=None, scratch=N
             vf = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
                   f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,"
                   f"tpad=stop_mode=clone:stop_duration={shot['duration']}")
-            if captions and shot["line"]:
-                overlay_text(tmp / "line.png", size, shot["line"])
+            caption = shot.get("cutCaption", shot["line"])
+            if captions and caption:
+                overlay_text(tmp / "line.png", size, caption)
                 args += ["-i", str(tmp / "line.png")]
                 vf += f"[bg];[bg][{1 if audio else 2}:v]overlay=0:0"
             graph = vf + "[v]"
@@ -262,13 +267,15 @@ def compose(project, dest, path_for, report, captions, narration=None, scratch=N
                     voice_index = args.count("-i")
                     args += ["-protocol_whitelist", "file,pipe", "-i", str(path_for(dubbing["file"]))]
                     # Preserve the last words when a shot is shortened. Short lines leave natural silence.
-                    speed = max(1.0, dubbing["duration"] / shot["duration"])
+                    speed = max(1.0, dubbing["duration"] / shot.get("originalDuration", shot["duration"]))
                     tempo = []
                     while speed > 2:
                         tempo.append("atempo=2")
                         speed /= 2
                     if speed > 1:
                         tempo.append(f"atempo={speed:.6f}")
+                    if shot.get("cutStart"):
+                        tempo.extend(["apad", f"atrim=start={shot['cutStart']}", "asetpts=PTS-STARTPTS"])
                     effects = ",".join(["aresample=48000", *tempo, f"volume={levels['narration'] / 100}"])
                     graph += (f";[{voice_index}:a:0]{effects}[voice];[base][voice]"
                               "amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=0:latency=1[dubbed]")
@@ -280,6 +287,8 @@ def compose(project, dest, path_for, report, captions, narration=None, scratch=N
             name = f"shot{i:04}.mp4"
             command(args + [str(tmp / name)])
             parts.append("file '" + name + "'")
+            if "cutStart" in shot:
+                parts.append(f"duration {shot['duration']:.9f}")
         report("正在拼接成片")
         (tmp / "list.txt").write_text("\n".join(parts), encoding="ascii")
         args = base + ["-f", "concat", "-safe", "1", "-i", "list.txt"]

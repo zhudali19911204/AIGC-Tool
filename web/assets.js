@@ -98,19 +98,42 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       return `<div class="linked-asset">${a?imageTag(a):""}<span><small>图${i+1}${a?" · "+label(a):""}${a?.archived?" · 已归档":""}</small>${esc(a?.name||"素材已移除")}</span>
         <button type="button" class="text-btn" data-do="asset-brief-remove" data-id="${esc(id)}" aria-label="移除${esc(a?.name||"资产图")}">移除</button></div>`;
     }).join("");
-    form.querySelector(".brief-assets").innerHTML=`<div class="field-title"><span>人物与场景资产图 <small>${ids.length} / 10</small></span>
-      ${button("asset-brief-pick","选择资产图","subtle","image")}</div>${cards?`<div class="brief-asset-grid">${cards}</div>`:'<div class="secondary">可从资产库选择或导入本地图片，作为剧本和分镜的视觉参考。</div>'}`;
+    form.querySelector(".brief-assets").innerHTML=`<div class="field-title"><span>人物与场景资产图 <small>${ids.length} 张</small></span>
+      ${button("asset-brief-pick","选择资产图","subtle","image")}</div>${cards?`<div class="brief-asset-grid">${cards}</div>`:'<div class="secondary">从资产库选择或导入图片，每位选中的人物和每个场景都会编入剧本与分镜。</div>'}`;
+  }
+
+  function appearances(draft) {
+    const ids=draft.boardBrief?.briefAssetIds;
+    if(!ids?.length||!draft.shots)return "";
+    const shotsByAsset=new Map(ids.map(id=>[id,[]]));
+    draft.shots.forEach((shot,index)=>{
+      for(const id of shot.assetIds||[])shotsByAsset.get(id)?.push(index+1);
+    });
+    const used=ids.filter(id=>shotsByAsset.get(id).length).length;
+    const rows=ids.map((id,i)=>{
+      const shots=shotsByAsset.get(id);
+      return `<li><span>图${i+1} · ${esc(draft.assetLabels?.[id]||"资产图")}</span><small>${shots.length?"第 "+shots.join("、")+" 镜":"尚未编入分镜"}</small></li>`;
+    }).join("");
+    return `<details class="brief-coverage"><summary>素材出场 · ${used} / ${ids.length}</summary><ul>${rows}</ul></details>`;
+  }
+
+  function matchingAssets() {
+    const query = $("#picker-search").value.trim().toLowerCase();
+    const type = $("#picker-category").value;
+    return images.filter(a=>(!a.archived || picker.original.includes(a.id)) &&
+      (!type||a.category===type) && (a.name+" "+label(a)).toLowerCase().includes(query));
+  }
+
+  function updatePickerCount() {
+    $("#picker-count").textContent=picker.form?`已选 ${picker.ids.length} 张`:`已选 ${picker.ids.length} / ${picker.max} 张`;
   }
 
   function pickerGrid() {
-    const query = $("#picker-search").value.trim().toLowerCase();
-    const type = $("#picker-category").value;
-    const visible = images.filter(a=>(!a.archived || picker.original.includes(a.id)) &&
-      (!type||a.category===type) && (a.name+" "+label(a)).toLowerCase().includes(query));
+    const visible=matchingAssets();
     $("#picker-grid").innerHTML = visible.map((a,i)=>`<label class="picker-card">
       <input type="checkbox" value="${a.id}" ${picker.ids.includes(a.id)?"checked":""}>${imageTag(a,i>=12)}
       <span><small>${label(a)}${a.archived?" · 已归档":""}</small> ${esc(a.name)}</span></label>`).join("")||'<p class="empty">没有匹配的资产图。</p>';
-    $("#picker-count").textContent = `已选 ${picker.ids.length} / ${picker.max} 张`;
+    updatePickerCount();
   }
 
   async function pick(el,form=null) {
@@ -119,9 +142,9 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(project()?.id!==p.id||!el.isConnected||el.closest("[hidden]")||(!form&&shot()?.id!==s.id))return;
     const original=form?form.savedBrief.briefAssetIds:s.assetIds;
     const available=ids.filter(id=>{const a=byId(id);return a&&(!a.archived||original.includes(id));});
-    picker = {form,pid:p.id,sid:s?.id,revision:p.revision,ids:available,original,max:!form&&s.reference?9:10};
+    picker = {form,pid:p.id,sid:s?.id,revision:p.revision,ids:available,original,max:form?null:(s.reference?9:10)};
     const missing=available.length!==ids.length?'<p class="hint">部分素材已被移除或归档，请核对本次选择。</p>':"";
-    const imports=form?`<div class="picker-imports">${Object.entries(categories).map(([k,v])=>
+    const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(categories).map(([k,v])=>
       button("asset-picker-import","导入"+v+"图","subtle","plus",`data-category="${k}"`)).join("")}
       <input id="picker-file" type="file" multiple hidden accept="image/jpeg,image/png,image/webp"></div>`:"";
     modal(form?"选择剧本参考资产":"选择分镜资产图",`<div class="library-search"><input id="picker-search" type="search" aria-label="查找资产" placeholder="搜索人物或场景">
@@ -135,9 +158,8 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     const target=picker, files=Array.from(input.files), type=input.dataset.category;
     input.value="";
     if(!files.length||target.importing)return;
-    if(files.length+target.ids.length>target.max)throw Error("人物和场景合计最多可选 10 张。");
     const current=()=>picker===target&&input.isConnected&&$("#dialog").open;
-    const controls=input.closest("dialog").querySelectorAll("#picker-grid input,#picker-search,#picker-category,[data-do=asset-picker-import],[data-do=asset-apply]");
+    const controls=input.closest("dialog").querySelectorAll("#picker-grid input,#picker-search,#picker-category,[data-do=asset-picker-import],[data-do=asset-picker-all],[data-do=asset-apply]");
     target.importing=true;
     controls.forEach(e=>e.disabled=true);
     try {
@@ -200,6 +222,10 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       case "asset-pick": await pick(el);break;
       case "asset-brief-pick": await pick(el,el.closest("form"));break;
       case "asset-brief-remove": {const form=el.closest("form");setBriefAssets(form,form.briefAssetIds.filter(i=>i!==id));break;}
+      case "asset-picker-all": {
+        picker.ids=[...new Set([...picker.ids,...matchingAssets().map(a=>a.id)])];
+        pickerGrid();break;
+      }
       case "asset-picker-import": {const input=$("#picker-file");input.dataset.category=el.dataset.category;input.click();break;}
       case "asset-apply": {
         if(picker.importing||project()?.id!==picker.pid||!el.closest("dialog[open]"))break;
@@ -230,10 +256,10 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(el.id==="picker-category")pickerGrid();
     if(el.id==="picker-file")importForBrief(el).catch(fail);
     if(el.matches("#picker-grid input")){
-      if(el.checked && picker.ids.length>=picker.max){el.checked=false;fail(Error(picker.form?"人物和场景合计最多可选 10 张。":"加上镜头参考图，每镜最多可选 10 张。"));return}
+      if(el.checked && picker.max!==null && picker.ids.length>=picker.max){el.checked=false;fail(Error("加上镜头参考图，每镜最多可选 10 张。"));return}
       picker.ids=picker.ids.filter(id=>id!==el.value);
       if(el.checked)picker.ids.push(el.value);
-      $("#picker-count").textContent=`已选 ${picker.ids.length} / ${picker.max} 张`;
+      updatePickerCount();
     }
     if(el.matches("#asset-form [name=category]")){
       $("#asset-form [data-character-voice]").hidden=el.value!=="character";
@@ -242,5 +268,5 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(el.matches("#asset-form [type=file]") && el.files[0] && !$("#asset-form [name=name]").value.trim())
       $("#asset-form [name=name]").value=el.files[0].name.replace(/\.[^.]+$/,"").slice(0,120);
   });
-  return {byId,refresh,render,shotPanel,setBriefAssets,handle};
+  return {byId,refresh,render,shotPanel,setBriefAssets,appearances,handle};
 }

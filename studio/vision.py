@@ -1,14 +1,55 @@
 """Build labelled image inputs for storyboard, shot and quick-film conversations."""
 import base64
 import json
+import math
 import os
 import re
 from io import BytesIO
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from .assets import CATEGORIES
 from .store import Problem, shot_assets
+
+
+INLINE_IMAGES = 10
+
+
+def board_sheet_groups(count):
+    per_sheet = max(1, math.ceil(count / INLINE_IMAGES))
+    return [list(range(first, min(first + per_sheet, count + 1))) for first in range(1, count + 1, per_sheet)]
+
+
+def write_board_sheets(folder, meta):
+    """Keep the original asset numbers visible in a single multimodal script request."""
+    groups = board_sheet_groups(len(meta["refs"]))
+    for page, numbers in enumerate(groups, 1):
+        columns = math.ceil(math.sqrt(len(numbers)))
+        cell = min(880, 1920 // columns)
+        rows = math.ceil(len(numbers) / columns)
+        sheet = Image.new("RGB", (columns * cell, rows * cell), "#212326")
+        draw = ImageDraw.Draw(sheet)
+        header, pad = min(45, cell // 4), max(2, cell // 90)
+        for i, number in enumerate(numbers):
+            x, y = (i % columns) * cell, (i // columns) * cell
+            mark = f"#{number}"
+            left, top, right, bottom = draw.textbbox((0, 0), mark)
+            label = Image.new("L", (right-left, bottom-top))
+            ImageDraw.Draw(label).text((-left, -top), mark, fill=255)
+            label = ImageOps.contain(label, (cell-2*pad, header-2*pad), Image.Resampling.NEAREST)
+            sheet.paste("white", (x + pad, y + pad), label)
+            try:
+                with Image.open(folder / meta["refs"][number-1]) as im:
+                    if im.format not in ("JPEG", "PNG") or im.width * im.height > 50_000_000:
+                        raise ValueError("unsupported image")
+                    tile = ImageOps.contain(ImageOps.exif_transpose(im).convert("RGBA"),
+                                            (cell - 2*pad, cell - header - pad), Image.Resampling.LANCZOS)
+                    sheet.paste(tile, (x + (cell-tile.width)//2, y + header + (cell-header-tile.height)//2), tile)
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                label = meta["referenceLabels"][number-1]
+                raise Problem(f"无法读取图{number}（{label}），请检查这张资产图。", 422) from exc
+        sheet.save(folder / f"board-assets-{page}.jpg", "JPEG", quality=90)
+    meta["assetSheets"] = groups
 
 
 def shot_references(project, shot):
@@ -58,8 +99,21 @@ def image_block(path, label):
 def prompt_attachments(folder, can_send_images, manifest=None):
     manifest = manifest or folder / "input.json"
     data = json.loads(manifest.read_text("utf-8-sig"))
+    if data.get("kind") == "autocut":
+        if not can_send_images:
+            raise Problem("AI 剪辑需要 Qwen Code 的图片输入能力，请更新后继续原任务。", 422)
+        context = {k:data[k] for k in ("kind","name","brief","style","script","editTarget","pace","notes","referenceLabels")}
+        context["sources"] = [{k:v for k,v in row.items() if k not in ("file","take","stamp","shot")}
+                              for row in data["sources"]]
+        context["taskInstructions"] = (folder / ".qwen/commands/studio-task.md").read_text("utf-8")
+        parts = [{"type":"resource","resource":{"uri":manifest.as_uri(),"mimeType":"text/plain",
+                                                 "text":json.dumps(context, ensure_ascii=False)}}]
+        for n in sorted({s["sheet"] for s in context["sources"]}):
+            parts.append(image_block(folder / f"cut-{n}.jpg", f"剪辑素材画面表{n}"))
+        return parts
     names, labels = data["refs"], data["referenceLabels"]
-    if len(names) != len(labels) or len(names) > 10 or bool(names) != data["has_reference"]:
+    board = data.get("kind") == "board"
+    if len(names) != len(labels) or (not board and len(names) > INLINE_IMAGES) or bool(names) != data["has_reference"]:
         raise Problem("任务的参考图清单不完整，请从当前镜头重新生成。", 409)
     history = data.get("previousShots", [])
     videos = [row for row in history if row.get("file")]
@@ -67,13 +121,20 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         raise Problem("前镜视频的画面表不完整，请重新生成本镜提示词。", 409)
     if (names or videos) and not can_send_images:
         raise Problem("当前 Qwen Code 未提供图片输入能力，请更新 Qwen Code 后继续本任务。", 422)
-    if data.get("kind") == "board":
+    if board:
         fields = ("assets", "target")
     elif data.get("kind") in ("quick", "quick-part"):
         fields = ("assets", "segments", "target")
     else:
         fields = ("shot",)
     context = {k: data[k] for k in ("name", "brief", "style", "ratio", "quality", "referenceLabels", *fields)}
+    sheets = []
+    if board and len(names) > INLINE_IMAGES:
+        sheets = board_sheet_groups(len(names))
+        if sheets != data.get("assetSheets") or [a["number"] for a in data["assets"]] != list(range(1, len(names)+1)):
+            raise Problem("剧本资产图表与所选清单不一致，请重新生成剧本。", 409)
+        context["assetSheets"] = sheets
+        context["assetLayout"] = "按 assetSheets 的页序读图。每格左上角的 #N 是全片统一的 assets.number。同页各格是独立的原始资产。"
     command = folder / ".qwen/commands/studio-task.md"
     if command.is_file():
         # Multimodal ACP clients may forward the slash command literally. Ship the actual
@@ -100,7 +161,10 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     for i, (name, label) in enumerate(zip(names, labels), 1):
         if name not in (f"ref-{i}.jpg", f"ref-{i}.png"):
             raise Problem("任务的参考图文件不匹配，请从当前镜头重新生成。", 409)
-        parts.append(image_block(folder / name, f"图{i}（{label}）"))
+        if not sheets:
+            parts.append(image_block(folder / name, f"图{i}（{label}）"))
+    for page, numbers in enumerate(sheets, 1):
+        parts.append(image_block(folder / f"board-assets-{page}.jpg", f"资产图表 {page}（图{numbers[0]} 至图{numbers[-1]}）"))
     for n in sorted({row["sheet"] for row in videos}):
         path = manifest.parent / f"history-{n}.jpg"
         shared = data.get("sharedSheets", {}).get(str(n))
@@ -121,18 +185,21 @@ def pending_part(folder):
 
 def visual_turns(text, parts):
     final = [{"type":"text", "text":text}, *parts]
-    if len(parts)-1 <= 10:
+    if len(parts)-1 <= INLINE_IMAGES:
         return [final]
     context = json.loads(parts[0]["resource"]["text"])
     split = 1+len(context["referenceLabels"])
     sheets = parts[split:]
     turns = []
-    for start in range(0, len(sheets), 10):
-        batch = sheets[start:start+10]
-        rows = [r for r in context["previousShots"] if start < r.get("sheet", 0) <= start+len(batch)]
-        instruction = (f"先观察并记住历史画面表 {start+1} 至 {start+len(batch)}，每行从左到右为开头、中段和收尾。"
+    editing = context.get("kind") == "autocut"
+    label = "剪辑素材画面表" if editing else "历史画面表"
+    for start in range(0, len(sheets), INLINE_IMAGES):
+        batch = sheets[start:start+INLINE_IMAGES]
+        rows = [r for r in context["sources" if editing else "previousShots"] if start < r.get("sheet", 0) <= start+len(batch)]
+        layout = "每格标有素材时间和 24fps 帧号。" if editing else "每行从左到右为开头、中段和收尾。"
+        instruction = (f"先观察并记住{label} {start+1} 至 {start+len(batch)}，{layout}"
                        "本轮只确认收到资料并结束回复，等待工作台发送本镜的创作指令。\n" + json.dumps(rows, ensure_ascii=False))
         turns.append([{"type":"text","text":instruction}, *batch])
-    context["historyLayout"] = "历史画面表已在本会话前置消息中依序发送。本条消息所附图片按 referenceLabels 排列。"
+    context["historyLayout"] = f"{label}已在本会话前置消息中依序发送。本条消息所附图片按 referenceLabels 排列。"
     parts[0]["resource"]["text"] = json.dumps(context, ensure_ascii=False)
     return [*turns, final[:split+1]]

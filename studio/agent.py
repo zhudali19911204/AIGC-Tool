@@ -17,10 +17,10 @@ from pathlib import Path
 from threading import RLock, Thread
 
 from .chat import Conversation, transcript
-from .assets import CATEGORIES, SIZES, add_asset, asset_fields, character_voice, describe_assets, shot_image_ids
-from . import audio_tool, continuity, export, image_tool, quickfilm, recordings, reference_files, voice_profiles, wan_cast
+from .assets import CATEGORIES, SHOT_IMAGE_LIMIT, SIZES, add_asset, asset_fields, board_shot_assets, character_voice, describe_assets
+from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
-from .vision import shot_references
+from .vision import INLINE_IMAGES, shot_references, write_board_sheets
 from .wan_tool import ORIGIN, SUBMIT, atomic_json
 
 
@@ -59,9 +59,12 @@ BOARD = """读取当前目录的 input.json。你是短视频编剧兼分镜导�
 结果结构为 {"script":"完整剧本","shots":[{"title":"镜头名","visual":"画面","camera":"景别与运镜","line":"台词或旁白","prompt":"万相提示词","duration":5}]}。"""
 
 BOARD_IMAGES = BOARD + """
-本条消息附上了用户选择的人物及场景资产图，顺序对应 assets 中的 number 和 referenceLabels。逐张观察图片，结合简报写剧本。
-简报留空时依据这些素材构思。保持人物外貌、服装和场景布局、光线的连续性，按剧情安排所选人物与场景。
-每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。与所选素材无关的镜头用 []。
+用户选中的每一项资产都必须参与故事。单图按 assets.number 排列。有 assetSheets 时，按每格标出的 #N 对应同编号资产。逐一观察全部人物和场景。
+在剧本正文中，给每位人物一个可辨认的动作、互动或台词，给每个场景安排具体事件。按人物出场和地点转换自然展开，可分组接力、交叉剪辑或安排群戏。
+每项资产首次实际出现时用资产名称，或在动作和场景说明中的角色别名、地点名后标注[图N]。同名资产分别标号。群戏也要写清每个人做了什么。图号只用于舞台说明。
+简报留空时依据全部素材构思。保持人物外貌、服装和场景布局、光线的连续性。
+每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。每镜最多 10 张（含场景），多人可分镜拍摄。空镜用到所选场景时也要引用。无对应资产时用 []。
+写出 result.json 前逐项核对 assets，确认每个编号在剧本中有实际出场、且在至少一个对应分镜的 images 中出现。
 在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。"""
 
 PROMPT = """为当前镜头生成一段可直接用于万相视频的中文分镜提示词。当前消息包含镜头资料和按 referenceLabels 顺序附上的图片。
@@ -108,6 +111,7 @@ class Agent:
         self.volatile_music_key = ""
         self.volatile_upload_key = ""
         self.sessions = {}
+        self.cut_result_stamps = {}
         self.voice_secret = secrets.token_bytes(32)
         self.voice_port = None
         self.next_reference_cleanup = 0
@@ -222,12 +226,15 @@ class Agent:
         if kind == "board":
             ids = project.get("briefAssetIds", [])
             if ids:
+                min_seconds = 2 * ((len(ids) + SHOT_IMAGE_LIMIT - 1) // SHOT_IMAGE_LIMIT)
+                if project["target"] < min_seconds:
+                    raise Problem(f"已选 {len(ids)} 张资产图。每镜最多 {SHOT_IMAGE_LIMIT} 张、至少 2 秒，请把目标片长调到至少 {min_seconds} 秒以安排全部出场。")
                 records = project.get("shotAssets", {})
                 if any(i not in records for i in ids):
                     raise Problem("简报中的资产图已不可用，请重新选择。", 409)
                 rows = [records[i] for i in ids]
                 assets = describe_assets(rows)
-                meta.update(kind="board", assets=assets, has_reference=True,
+                meta.update(kind="board", assets=assets, requireAllAssets=True, has_reference=True,
                             referenceLabels=[f"{a['category']}「{a['name']}」" for a in assets])
                 return meta, [r["file"] for r in rows], BOARD_IMAGES
             if not project["brief"].strip():
@@ -294,6 +301,10 @@ class Agent:
             meta["refs"].append(name)
         if meta.get("previousShots") and (meta.get("kind") == "prompt" or meta.get("requireContinuityPrompt")):
             continuity.write_sheets(folder, meta["previousShots"], self.store.asset, self.store.root / "cache/continuity")
+        if meta.get("kind") == "autocut":
+            autocut.write_sheets(self.store, folder, meta)
+        if meta.get("kind") == "board" and len(refs) > INLINE_IMAGES:
+            write_board_sheets(folder, meta)
         atomic_json(folder / "input.json", meta)
 
     def write_run(self, folder, kind, meta, refs, command):
@@ -302,7 +313,7 @@ class Agent:
         spec = self.providers()
         provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
                     "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-        if kind in ("prompt", "quick") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
+        if kind in ("prompt", "quick", "autocut") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
             provider["generationConfig"] = {"modalities": {"image": True}}
         atomic_json(commands.parent / "settings.json", {
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
@@ -340,7 +351,7 @@ class Agent:
             "\r\nif errorlevel 1 (\r\n  if exist error.json type error.json\r\n  exit /b 1\r\n)\r\n").encode())
         return "cmd.exe /d /c " + name + ".cmd"
 
-    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None):
+    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None):
         if kind == "lipsync":
             raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
@@ -365,7 +376,11 @@ class Agent:
                 if kind != "board" or not isinstance(board_brief, dict):
                     raise Problem("创作简报格式无效。")
                 draft = edit_brief(con, dict(p), board_brief)
-        if kind in ("music", "speech"):
+        if kind == "autocut":
+            if sid or not export.ffmpeg():
+                raise Problem("AI 剪辑需要项目视频和 FFmpeg，请检查本机导出组件。", 422)
+            meta, refs, command = autocut.prepare(p, edit), [], autocut.COMMAND
+        elif kind in ("music", "speech"):
             shot = shot_by_id(p, sid) if sid is not None else None
             profile = None
             if kind == "speech" and isinstance(audio, dict) and "profileId" in audio:
@@ -429,8 +444,8 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles:
-                return jid  # The cast and dialogue are already saved; resume this job in the task list.
+            if roles or kind == "autocut":
+                return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
 
@@ -554,7 +569,7 @@ class Agent:
             task_settings = read_json(settings)
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
-            visual_job = job["kind"] in ("prompt", "quick") or bool(job["brief_assets"]) or (
+            visual_job = job["kind"] in ("prompt", "quick", "autocut") or bool(job["brief_assets"]) or (
                 job["kind"] == "video" and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
                 job = con.execute("SELECT status,owner,chat_owner,project,shot,kind FROM jobs WHERE id=?", (jid,)).fetchone()
@@ -631,6 +646,7 @@ class Agent:
         with self.lock:
             jobs = self.store.delete_projects(selected, {jid: session.phase for jid, session in self.sessions.items()}, delete_history)
             for jid in jobs:
+                self.cut_result_stamps.pop(jid, None)
                 session = self.sessions.pop(jid, None)
                 if session:
                     session.stop()
@@ -638,6 +654,7 @@ class Agent:
     def delete_job(self, jid):
         with self.lock:
             self.store.delete_job(jid)
+            self.cut_result_stamps.pop(jid, None)
             session = self.sessions.pop(jid, None)
         if session:
             session.stop()
@@ -671,9 +688,11 @@ class Agent:
 
     def sync(self, job):
         video_job = job["kind"] in ("video", "rough", "lipsync")
-        if job["kind"] == "export" or job["status"] not in ("running", "paused", "error", "ready"):
+        cut = job["kind"] == "autocut"
+        if job["kind"] == "export" or (job["status"] not in ("running", "paused", "error", "ready")
+                                       and not (cut and job["status"] == "done")):
             return
-        if job["status"] == "error" and not (video_job or job["kind"] in ("image", "quick", "music", "speech")):
+        if job["status"] == "error" and not (cut or video_job or job["kind"] in ("image", "quick", "music", "speech")):
             return
         jid = job["id"]
         folder = self.store.root / "runs" / jid
@@ -683,7 +702,23 @@ class Agent:
                 session = None
             result = folder / "result.json"
             error = folder / "error.json"
-            if not result.is_file():
+            if cut:
+                try:
+                    stat = result.stat()
+                except FileNotFoundError:
+                    if job["status"] == "done":
+                        return
+                except OSError:
+                    autocut.refresh_result(self.store, jid)
+                    return
+                else:
+                    # Polling can skip an unchanged file. Opening, saving and exporting always read it.
+                    stamp = (stat.st_mtime_ns, stat.st_size)
+                    if job["status"] != "done" or self.cut_result_stamps.get(jid) != stamp:
+                        if not autocut.refresh_result(self.store, jid):
+                            self.cut_result_stamps[jid] = stamp
+                    return
+            if cut or not result.is_file():
                 if job["kind"] == "lipsync":
                     if job["status"] == "running" and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
                         self.store.set_job(jid, "paused", "旧版任务已停止，可查看原对话。", expected="running")
@@ -805,8 +840,9 @@ class Agent:
                         if [a["id"] for a in assets] != ids:
                             raise Problem("草案的资产图清单与任务不匹配，请核对本次素材。")
                         if assets:
-                            for i, (shot, item) in enumerate(zip(shots, src), 1):
-                                shot["assetIds"] = shot_image_ids(assets, item.get("images"), i, allow_empty=True)
+                            assignments = board_shot_assets(assets, script, src, manifest.get("requireAllAssets", False))
+                            for shot, asset_ids in zip(shots, assignments):
+                                shot["assetIds"] = asset_ids
                         brief = {k: manifest[k] for k in BRIEF_FIELDS if k in manifest}
                         data = dict(script=script, shots=shots, boardBrief={**brief, "briefAssetIds": ids},
                                     **manifest.get("boardDraft", {}))

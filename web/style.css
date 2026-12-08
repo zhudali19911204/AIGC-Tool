@@ -73,6 +73,8 @@ dialog{width:min(510px,calc(100vw - 32px));max-height:85vh;color:var(--ink);back
 .brief-assets .field-title small{margin-left:6px;color:var(--muted);font-size:11px}
 .brief-asset-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:6px}
 .brief-asset-grid .linked-asset{margin:0}
+.brief-coverage{margin-bottom:12px}.brief-coverage summary{cursor:pointer;color:var(--accent)}
+.brief-coverage ul{list-style:none;padding:0;max-height:180px;overflow:auto}.brief-coverage li{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:4px 0}.brief-coverage small{color:var(--muted)}
 .picker-imports{display:flex;flex-wrap:wrap;gap:8px}
 .history-tabs{margin:0;flex-wrap:wrap}
 .history-tabs button{flex:none}
@@ -173,4 +175,11 @@ dialog:has(#assembly-picker:not([hidden])){width:min(650px,calc(100vw - 32px))}
 .voice-card{padding:14px;display:grid;align-content:start;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
 .voice-card audio{width:100%;height:34px}.voice-card .hint{margin:0}.voice-card strong{overflow-wrap:anywhere}
 .assembly-record{margin-top:12px}.assembly-record summary{cursor:pointer}.assembly-record ol{padding-left:24px;line-height:1.75}
+.cut-settings{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px}.cut-settings summary{font-weight:600;cursor:pointer;color:var(--accent)}
+.cut-parameters{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.cut-settings [data-cut-status]{margin-left:8px}
+dialog:has(#cut-editor){width:min(720px,94vw)}.cut-toolbar,.cut-add,.cut-controls,.cut-row-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cut-toolbar{margin:10px 0}.cut-add select{max-width:70%}.cut-list{padding:0;list-style:none;margin:12px 0}.cut-list li{padding:12px 0;border-top:1px solid var(--line)}
+.cut-row-title{justify-content:space-between}.cut-row-title small,.cut-controls label,.cut-toolbar small{color:var(--muted);font-size:12px}
+.cut-controls{margin:8px 0}.cut-controls input{display:block;width:90px;padding:5px}.cut-list .field{margin-bottom:0}
+.cut-monitor video{display:block;width:100%;max-height:34vh;background:#101112}.cut-monitor p{margin:5px 0;white-space:pre-line}
 @media(max-width:460px){.assembly-track{grid-template-columns:2ch 1fr auto;gap:5px 8px}.assembly-shot{grid-column:2/4}.assembly-track select,.assembly-missing{grid-column:2}}

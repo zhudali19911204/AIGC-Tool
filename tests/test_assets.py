@@ -4,16 +4,17 @@ import os
 import re
 import tempfile
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 from app import create_app
 from studio import export, image_tool, wan_tool
+from studio.chat import Conversation
 from studio.store import Problem, preview_image
-from studio.vision import prompt_attachments
+from studio.vision import board_sheet_groups, prompt_attachments, visual_turns
 
 
 def png(color=(105, 55, 32)):
@@ -83,7 +84,7 @@ class AssetTests(unittest.TestCase):
             self.client.patch(path, headers=self.headers, json={"archived":True})
         shots = [{"title":t, "duration":2, "prompt":t, "images":images} for t,images in
                  (("门厅",[1]),("主角进门",[2,1]),("片尾",[]))]
-        (folder/"result.json").write_text(json.dumps({"script":"成片剧本","shots":shots}), "utf8")
+        (folder/"result.json").write_text(json.dumps({"script":"女主走入大厅，朝镜头挥手。","shots":shots}), "utf8")
         self.agent.sync(self.store.job(jid))
         job = self.store.job(jid)
         self.assertEqual(job["status"], "ready", job["message"])
@@ -123,7 +124,7 @@ class AssetTests(unittest.TestCase):
 
     def test_board_rejects_bad_selections_and_can_correct_invalid_shot_numbers(self):
         aid = self.upload()["id"]
-        for ids, status in (([aid,aid],400),([aid,None],400),(None,400),([str(i) for i in range(11)],400),(["gone"],409)):
+        for ids, status in (([aid,aid],400),([aid,None],400),(None,400),([str(i) for i in range(11)],409),(["gone"],409)):
             with self.subTest(ids=ids):
                 result = self.client.post(self.project_url+"/jobs", headers=self.headers,
                                           json={"kind":"board","boardBrief":{"briefAssetIds":ids}})
@@ -132,7 +133,7 @@ class AssetTests(unittest.TestCase):
         jid, folder = self.start("board", boardBrief={"briefAssetIds":[aid],"target":3})
         for numbers, valid in ((None,False), ([True],False), ([2],False), ([1,1],False), ([1],True)):
             shot = {"prompt":"俯视","duration":3,"images":numbers}
-            (folder/"result.json").write_text(json.dumps({"script":"剧本","shots":[shot]}), "utf8")
+            (folder/"result.json").write_text(json.dumps({"script":"雨巷里的水面映出屋檐。","shots":[shot]}), "utf8")
             self.agent.sync(self.store.job(jid))
             job = self.store.job(jid)
             if valid:
@@ -142,6 +143,107 @@ class AssetTests(unittest.TestCase):
                 self.assertIn("images", job["message"])
         self.assertEqual(self.client.post(f"/api/jobs/{jid}/close", headers=self.headers, json={}).status_code, 200)
         self.assertEqual(self.client.delete("/api/assets/"+aid, headers=self.headers).status_code, 200)
+
+    def test_brief_with_fifteen_characters_keeps_every_image_and_checks_script_and_shots(self):
+        names = ["公司停车场"] + [f"同事{i}" for i in range(1,16)]
+        colors = [(20+i*13, 30+i*9, 215-i*11) for i in range(len(names))]
+        ids = [self.upload(name, "character" if i else "scene", colors[i])["id"] for i,name in enumerate(names)]
+        response = self.client.patch(self.project_url, headers=self.headers, json={"briefAssetIds":ids})
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(create_app(self.root).extensions["studio"][0].read(self.pid)["briefAssetIds"], ids)
+        too_short = self.client.post(self.project_url+"/jobs", headers=self.headers, json={"kind":"board","boardBrief":{"target":2}})
+        self.assertEqual(too_short.status_code, 400)
+        self.assertIn("至少 4 秒", too_short.json["error"])
+        jid, folder = self.start("board",boardBrief={"target":6})
+        turns = visual_turns("/studio-task", prompt_attachments(folder,True))
+        self.assertEqual(len(turns),1)
+        _, manifest, *blocks = turns[0]
+        context = json.loads(manifest["resource"]["text"])
+        self.assertEqual([a["id"] for a in context["assets"]],ids)
+        groups = context["assetSheets"]
+        self.assertEqual([n for group in groups for n in group],list(range(1,17)))
+        self.assertEqual(len(groups),len(blocks))
+        self.assertLessEqual(len(blocks),10)
+        for numbers, block in zip(groups,blocks):
+            with Image.open(BytesIO(base64.b64decode(block["data"]))) as sheet:
+                # This 16-image brief has two numbered portraits per page.
+                for col,n in enumerate(numbers):
+                    pixel=sheet.getpixel(((col*2+1)*sheet.width//4,sheet.height//2))
+                    self.assertLess(max(abs(a-b) for a,b in zip(pixel,colors[n-1])),8)
+        first=list(range(1,10))
+        second=[1]+list(range(10,17))
+        script="公司停车场的门缓缓打开。"+"".join(name+"举起红包。" for name in names[1:-1])+"最后，小李[图16]展开春联。"
+        def finish(text, last):
+            wan_tool.atomic_json(folder/"result.json",{"script":text,"shots":[
+                {"duration":3,"prompt":"前排举起红包","images":first},{"duration":3,"prompt":"后排展开春联","images":last}]})
+            self.agent.sync(self.store.job(jid))
+            return self.store.job(jid)
+        missing=finish(script,second[:-1])
+        self.assertEqual(missing["status"],"paused")
+        self.assertIn("图16「同事15」",missing["message"])
+        self.assertEqual(self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers).status_code,409)
+        missing=finish(script.replace("同事1举起红包。",""),second)
+        self.assertIn("剧本尚未写入图2「同事1」",missing["message"])
+        crowded=finish(script,list(range(1,17)))
+        self.assertIn("每镜最多 10 张",crowded["message"])
+        self.assertEqual(finish(script,second)["status"],"ready")
+        project=self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers).json
+        self.assertEqual(project["script"],script)
+        self.assertEqual(project["briefAssetIds"],ids)
+        for shot, numbers in zip(project["shots"], (first,second)):
+            self.assertEqual(shot["assetIds"],[ids[n-1] for n in numbers])
+            _, refs, _=self.agent.prepare(project,"video",shot["id"])
+            self.assertEqual(refs,[project["shotAssets"][ids[n-1]]["file"] for n in numbers])
+
+    def test_one_missing_asset_correction_in_the_same_generation(self):
+        hero=self.upload("财务小陈","character")
+        _,folder=self.start("board",boardBrief={"briefAssetIds":[hero["id"]],"target":3})
+        proc=Mock(stdin=StringIO())
+        session=Conversation(folder,proc,"",None,False,shot_prompt=True)
+        session.phase,session.can_send_images="idle",True
+        session.send("/studio-task")
+        wan_tool.atomic_json(folder/"result.json",{"script":"众人集合。","shots":[{"duration":3,"prompt":"全景","images":[]}]})
+        reply={"result":{"stopReason":"end_turn"}}
+        session._response("session/prompt",reply)
+        packets=proc.stdin.getvalue().splitlines()
+        self.assertEqual(len(packets),2)
+        correction=json.loads(packets[-1])["params"]["prompt"]
+        self.assertEqual(len(correction),1)
+        self.assertIn("图1「财务小陈」",correction[0]["text"])
+        session._response("session/prompt",reply)
+        self.assertEqual(len(proc.stdin.getvalue().splitlines()),2)
+        session.send("/studio-task")
+        session.cancel()
+        sent_after_cancel=proc.stdin.getvalue()
+        session._response("session/prompt",reply)
+        self.addCleanup(session.idle_timer.cancel)
+        self.assertEqual(proc.stdin.getvalue(),sent_after_cancel)
+
+    def test_same_named_assets_and_older_board_snapshots(self):
+        ids=[self.upload("小陈","character")["id"] for _ in range(2)]
+        jid,folder=self.start("board",boardBrief={"briefAssetIds":ids,"target":3})
+        draft={"script":"小陈[图1]拉起同事的手。","shots":[{"duration":3,"prompt":"两人握手","images":[1,2]}]}
+        def finish():
+            wan_tool.atomic_json(folder/"result.json",draft)
+            self.agent.sync(self.store.job(jid))
+            return self.store.job(jid)
+        self.assertIn("图2「小陈」",finish()["message"])
+        draft["script"]="小陈[图1]和搭档[图2]握手。"
+        self.assertEqual(finish()["status"],"ready")
+        # A saved job from before the coverage contract keeps its original input format.
+        jid,folder=self.start("board",boardBrief={"briefAssetIds":ids,"target":3})
+        manifest=json.loads((folder/"input.json").read_text("utf8"))
+        manifest.pop("requireAllAssets")
+        wan_tool.atomic_json(folder/"input.json",manifest)
+        draft["script"]="两人握手。"
+        self.assertEqual(finish()["status"],"ready")
+
+    def test_board_sheet_numbers_across_partial_rows_and_large_briefs(self):
+        for count in (11,20,21,29,101,3000):
+            with self.subTest(count=count):
+                pages=board_sheet_groups(count)
+                self.assertLessEqual(len(pages),10)
+                self.assertEqual([n for page in pages for n in page],list(range(1,count+1)))
 
     def test_asset_archived_while_preparing_board_is_not_queued(self):
         aid = self.upload()["id"]
