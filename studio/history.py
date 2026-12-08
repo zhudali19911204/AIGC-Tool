@@ -14,14 +14,17 @@ def result_fields(raw):
     return value if isinstance(value, dict) else {}
 
 
-def saved_result(folder):
-    path = folder / "result.json"
+def saved_document(path):
     try:
         if path.stat().st_size <= 2_000_000:
             return result_fields(path.read_text("utf-8-sig"))
     except (OSError, UnicodeError):
         pass
     return {}
+
+
+def saved_result(folder):
+    return saved_document(folder / "result.json")
 
 
 def entry_for(job, project, root):

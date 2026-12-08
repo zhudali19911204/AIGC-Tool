@@ -6,11 +6,23 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .store import Problem, now, pick, selected_assets, string
 from .voice_profiles import voice_name
+from .wan_tool import prompt_name_issue
 
 
 CATEGORIES = {"character": "人物", "scene": "场景"}
 SIZES = ("1024*1536", "1536*1024", "1024*1024")
 SHOT_IMAGE_LIMIT = 10
+CHARACTER_DIRECTIONS = """
+每镜提示词的画面正文要逐一使用本镜引用的人物资产原名。首次出场就用资产名称作主语，接上该人物的外观和动作。单独的参考图标签、名单和对白不能代替画面描述。
+多人同镜要分别写清谁做什么。同名人物可用服装或位置区分。沿用镜头文字中已经给出的角色名，未命名的背景路人可以泛称。"""
+
+
+class CharacterPromptProblem(Problem):
+    """A complete draft left a bound character out of a shot prompt."""
+
+
+def prompt_characters(rows):
+    return {row["id"]: row["name"] for row in rows if row["category"] == "character"}
 
 
 def asset_fields(data, require_prompt=False):
@@ -73,30 +85,34 @@ def shot_image_ids(assets, numbers, shot_index, *, allow_empty=False):
     return [assets[n - 1]["id"] for n in numbers]
 
 
-def board_shot_assets(assets, script, shots, require_all):
+def board_shot_assets(assets, script, shots, require_all, characters=None):
     assignments = [shot_image_ids(assets, s.get("images"), i, allow_empty=True) for i, s in enumerate(shots, 1)]
-    if not require_all:
-        return assignments
-    used = {aid for row in assignments for aid in row}
-    names = Counter(a["name"] for a in assets)
-    # Match the longest name first so an appearance by “同事15” never counts as “同事1”.
-    marker = re.compile(r"[\[【（(]\s*图\s*([1-9][0-9]*)\s*[\]】）)]")
-    markers = set(marker.findall(script))
-    names_pattern = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-    mentions = set(re.findall(names_pattern, marker.sub("", script)))
-    missing_shots, missing_script = [], []
-    for asset in assets:
-        number, name = asset["number"], asset["name"]
-        label = f"图{number}「{name}」"
-        if asset["id"] not in used:
-            missing_shots.append(label)
-        if str(number) not in markers and (names[name] != 1 or name not in mentions):
-            missing_script.append(label)
     issues = []
-    if missing_script:
-        issues.append("剧本尚未写入" + "、".join(missing_script) + "。请在出场动作或场景说明中写资产名称或[图N]。")
-    if missing_shots:
-        issues.append("分镜尚未引用" + "、".join(missing_shots) + "。请在实际出镜的镜头填写 images。")
+    if require_all:
+        used = {aid for row in assignments for aid in row}
+        names = Counter(a["name"] for a in assets)
+        # Match the longest name first so an appearance by “同事15” never counts as “同事1”.
+        marker = re.compile(r"[\[【（(]\s*图\s*([1-9][0-9]*)\s*[\]】）)]")
+        markers = set(marker.findall(script))
+        names_pattern = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        mentions = set(re.findall(names_pattern, marker.sub("", script)))
+        missing_shots, missing_script = [], []
+        for asset in assets:
+            number, name = asset["number"], asset["name"]
+            label = f"图{number}「{name}」"
+            if asset["id"] not in used:
+                missing_shots.append(label)
+            if str(number) not in markers and (names[name] != 1 or name not in mentions):
+                missing_script.append(label)
+        if missing_script:
+            issues.append("剧本尚未写入" + "、".join(missing_script) + "。请在出场动作或场景说明中写资产名称或[图N]。")
+        if missing_shots:
+            issues.append("分镜尚未引用" + "、".join(missing_shots) + "。请在实际出镜的镜头填写 images。")
+    if characters:
+        missing_names = [prompt_name_issue(s.get("prompt"), characters, ids, f"第 {i} 镜")
+                         for i, (s, ids) in enumerate(zip(shots, assignments), 1)]
+        if any(missing_names):
+            raise CharacterPromptProblem("".join(issues + missing_names) + "请用本镜的人物原名写明各自的动作。")
     if issues:
         raise Problem("".join(issues))
     return assignments

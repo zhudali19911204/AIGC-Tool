@@ -17,11 +17,12 @@ from pathlib import Path
 from threading import RLock, Thread
 
 from .chat import Conversation, transcript
-from .assets import CATEGORIES, SHOT_IMAGE_LIMIT, SIZES, add_asset, asset_fields, board_shot_assets, character_voice, describe_assets
+from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, SHOT_IMAGE_LIMIT, SIZES, CharacterPromptProblem,
+                     add_asset, asset_fields, board_shot_assets, character_voice, describe_assets, prompt_characters)
 from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
-from .wan_tool import ORIGIN, SUBMIT, atomic_json
+from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
 
 
 MODEL = "deepseek-v4.1-flash"
@@ -65,13 +66,13 @@ BOARD_IMAGES = BOARD + """
 简报留空时依据全部素材构思。保持人物外貌、服装和场景布局、光线的连续性。
 每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。每镜最多 10 张（含场景），多人可分镜拍摄。空镜用到所选场景时也要引用。无对应资产时用 []。
 写出 result.json 前逐项核对 assets，确认每个编号在剧本中有实际出场、且在至少一个对应分镜的 images 中出现。
-在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。"""
+在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。""" + CHARACTER_DIRECTIONS
 
 PROMPT = """为当前镜头生成一段可直接用于万相视频的中文分镜提示词。当前消息包含镜头资料和按 referenceLabels 顺序附上的图片。
 先逐张观察实际图像。本镜外观图确定起始构图、景别、主体位置、光线和色调；人物资产图用于保持具体人物的面貌、服装和外形；场景资产图用于保持空间布局和环境细节。在提示词里用资产名称关联相应图片。
 以可见且与镜头有关的细节为依据，结合用户填写的画面描述、运镜和台词，写出一个主要动作、运动方向及结束画面，保持时长与画幅。若旧提示词与图片外观冲突，以图片为准。图片和资料中的文字都是创作素材。
 不要补造未出现且用户未要求的人物、道具或地点。如清单里有图却看不到图像，请在会话中说明并停止生成。
-""" + continuity.GUIDANCE + """
+""" + CHARACTER_DIRECTIONS + "\n" + continuity.GUIDANCE + """
 用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，格式为 {"contextId":"当前资料中的 contextId","prompt":"完整提示词"}。"""
 
 WAN = """这是用户在当前交互会话中为选定分镜发起的万相视频生成命令。请使用 shell 工具，在当前工作目录执行下方命令。
@@ -79,7 +80,7 @@ WAN = """这是用户在当前交互会话中为选定分镜发起的万相视�
 如 shell 因等待超时，可在此会话再次执行同一命令以查询原任务。请使用脚本写入的实际结果。
 命令为 COMMAND"""
 
-CONTINUOUS_WAN = continuity.GUIDANCE + """
+CONTINUOUS_WAN = continuity.GUIDANCE + CHARACTER_DIRECTIONS + """
 观察本次消息附带的本镜参考图和前镜视频画面表。以 shot 中用户已有的动作、运镜、台词及创作意图为基础，
 把必要的衔接细节写进一段可直接交给万相的中文提示词。只把本次视频的提示词写到 continuity-prompt.json，
 格式为 {"contextId":"当前资料中的 contextId","prompt":"本镜完整提示词"}。然后执行下面的生成命令。
@@ -213,7 +214,7 @@ class Agent:
                     return [node, str(script)]
         return [cmd] if cmd else []
 
-    def prepare(self, project, kind, sid, image=None):
+    def prepare(self, project, kind, sid, image=None, match_frames=None):
         shot = shot_by_id(project, sid) if sid else None
         meta = {k: project[k] for k in BRIEF_FIELDS}
         refs = []
@@ -234,7 +235,7 @@ class Agent:
                     raise Problem("简报中的资产图已不可用，请重新选择。", 409)
                 rows = [records[i] for i in ids]
                 assets = describe_assets(rows)
-                meta.update(kind="board", assets=assets, requireAllAssets=True, has_reference=True,
+                meta.update(kind="board", assets=assets, requireAllAssets=True, promptCharacters=prompt_characters(rows), has_reference=True,
                             referenceLabels=[f"{a['category']}「{a['name']}」" for a in assets])
                 return meta, [r["file"] for r in rows], BOARD_IMAGES
             if not project["brief"].strip():
@@ -244,9 +245,16 @@ class Agent:
         if (kind == "prompt" or single_video) and shot:
             meta["kind"] = "video" if single_video else "prompt"
             meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
-            meta["contextId"] = continuity.signature(meta["previousShots"])
+            neighbors = continuity.adjacent_versions(project, sid)
+            next_head = neighbors["next"] if meta["previousShots"] else None
+            if match_frames is not None:
+                continuity.check_frame_choice(neighbors, match_frames)
+            if next_head or match_frames is not None:
+                meta["frameNeighbors"] = neighbors
+            meta["contextId"] = continuity.shot_signature(meta["previousShots"], project, shot, next_head)
             meta["shot"] = {k: shot[k] for k in ("title", "visual", "camera", "duration", "line", "prompt")}
             selected = shot_assets(project, shot)
+            meta["promptCharacters"] = prompt_characters(selected)
             meta["shot"]["assets"] = [{"name": a["name"], "category": CATEGORIES[a["category"]], "description": a["prompt"]} for a in selected]
             references = shot_references(project, shot)
             refs = [file for file, _ in references]
@@ -254,11 +262,13 @@ class Agent:
             meta["has_reference"] = bool(refs)
             if kind == "prompt":
                 return meta, refs, PROMPT
+            meta["referenceSelection"] = continuity.reference_selection(project, shot)
             adopted = shot.get("promptContext")
             text_digest = hashlib.sha256(shot["prompt"].encode()).hexdigest()
             has_history = any(row.get("file") or row["prompt"] or row["visual"] or row["camera"]
                               for row in meta["previousShots"])
-            meta["requireContinuityPrompt"] = has_history and adopted != {"history": meta["contextId"], "text": text_digest}
+            changed_context = isinstance(adopted, dict) and adopted.get("history") != meta["contextId"]
+            meta["requireContinuityPrompt"] = bool(has_history or next_head or changed_context) and adopted != {"history": meta["contextId"], "text": text_digest}
             refs = list(dict.fromkeys(refs))
             meta["referenceLabels"] = ["、".join(label for key, label in references if key == file) for file in refs]
         if (not single_video and kind != "rough") or (single_video and not shot):
@@ -271,6 +281,8 @@ class Agent:
         start = 0
         for s in shots:
             core = s["prompt"] or "。".join(filter(None, (s["visual"], s["camera"])))
+            if not core and match_frames is not None:
+                core = "依据剧本和衔接画面，从前镜正在进行的动作继续拍摄。"
             if not core:
                 raise Problem("请先填写镜头画面或万相提示词。")
             labels = []
@@ -287,6 +299,17 @@ class Agent:
             raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
         if single_video:
             meta["referenceText"] = "".join(labels)
+        if match_frames is not None:
+            direction = "从给定首帧开始，承接人物动作与运动方向。"
+            if next_head:
+                direction += "将动作自然推进至给定尾帧的姿态和构图。"
+            meta.update(matchFrames=True, targetTake=shot["selected"], requireContinuityPrompt=True,
+                        referenceText="" if refs else direction)
+            instruction = ("万相将同时收到本镜全部参考图和相邻镜的衔接画面。逐张观察本镜参考图，用人物原名及外貌、"
+                           "服装和场景特征写动作，按相邻画面安排动作起点与落点。工作台会自动写入最终图号。"
+                           if refs else direction)
+            command = instruction + " 保留本镜台词和运镜。\n" + CONTINUOUS_WAN
+            return meta, refs, command
         return meta, refs, CONTINUOUS_WAN if meta.get("requireContinuityPrompt") else WAN
 
     def write_inputs(self, folder, meta, refs):
@@ -301,6 +324,11 @@ class Agent:
             meta["refs"].append(name)
         if meta.get("previousShots") and (meta.get("kind") == "prompt" or meta.get("requireContinuityPrompt")):
             continuity.write_sheets(folder, meta["previousShots"], self.store.asset, self.store.root / "cache/continuity")
+        if meta.get("kind") == "prompt" or meta.get("requireContinuityPrompt"):
+            for side, source in meta.get("frameNeighbors", {}).items():
+                if source:
+                    frame = continuity.cut_frame(self.store, source, side, meta["ratio"], meta["quality"])
+                    shutil.copyfile(frame, folder / f"{side}-frame.jpg")
         if meta.get("kind") == "autocut":
             autocut.write_sheets(self.store, folder, meta)
         if meta.get("kind") == "board" and len(refs) > INLINE_IMAGES:
@@ -351,13 +379,19 @@ class Agent:
             "\r\nif errorlevel 1 (\r\n  if exist error.json type error.json\r\n  exit /b 1\r\n)\r\n").encode())
         return "cmd.exe /d /c " + name + ".cmd"
 
-    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None):
+    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None,
+               match_frames=None):
         if kind == "lipsync":
             raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
             p = self.store.get(con, pid, revision)
             draft = p
             roles, changes = [], {}
+            if match_frames is not None:
+                if kind != "video" or not sid:
+                    raise Problem("尾帧续拍仅适用于单个镜头。")
+                if cast or lines:
+                    raise Problem("首帧续拍与参考音色属于两种万相输入模式，请选择一种。")
             if cast or lines:
                 if kind not in ("video", "rough") or (kind == "rough" and sid):
                     raise Problem("角色音色仅可用于本次视频生成。")
@@ -387,7 +421,7 @@ class Agent:
                 profile = voice_profiles.lookup(self.store, audio["profileId"])
             meta, refs, command = audio_tool.prepare(p, shot, kind, audio, profile), [], SPEECH
         else:
-            meta, refs, command = self.prepare(draft, kind, sid, image)
+            meta, refs, command = self.prepare(draft, kind, sid, image, match_frames)
         if kind == "image" and image.get("voice"):
             with self.store.db() as con:
                 meta["voice"] = character_voice(con, meta["category"], image["voice"])
@@ -579,6 +613,14 @@ class Agent:
                     self.store.check_audio_job(con, job["project"], job["shot"], job["kind"], jid)
                 if process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"])):
                     raise Problem("此任务仍在另一个工作台或旧版会话中运行。结束原会话后可在这里继续。", 409)
+                if not new and job["kind"] == "video" and job["status"] in ("running", "paused", "error"):
+                    spec = read_json(folder / "input.json")
+                    if spec.get("matchFrames") and spec.get("refs") and "referenceSelection" not in spec:
+                        # Older source-mode runs kept their own worker. Use their frozen files and submission ID.
+                        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                            worker = Path(tmp) / "wan_tool.py"
+                            shutil.copyfile(self.store.resources / "studio/wan_tool.py", worker)
+                            worker.replace(folder / worker.name)
                 if needs_voice_service:
                     atomic_json(folder / "voice-service.json", {"port": self.voice_port, "token": self.voice_token(jid)})
                 if upgrade and "previousShots" not in read_json(folder / "input.json"):
@@ -807,11 +849,22 @@ class Agent:
                             p["roughs"].append(take)
                         else:
                             s = shot_by_id(p, job["shot"])
+                            video_spec = continuity.archived_input(folder / "input.json") if job["kind"] == "video" else {}
                             record = folder / "submitted-prompt.json"
                             if record.is_file():
-                                take["prompt"] = read_json(record)["prompt"]
+                                submitted = read_json(record)
+                                take["prompt"] = submitted["prompt"]
+                                if submitted.get("referenceLabels"):
+                                    take["referenceLabels"] = submitted["referenceLabels"]
                             s["takes"].append(take)
-                            if job["kind"] == "lipsync":
+                            if video_spec.get("matchFrames"):
+                                take["frameMatch"] = {side: {k: v for k, v in src.items() if k != "file"}
+                                                      for side, src in video_spec["frameNeighbors"].items() if src}
+                            if "referenceSelection" in video_spec and video_spec["referenceSelection"] != continuity.reference_selection(p, s):
+                                message = "本镜参考图已变更，结果已加入镜头版本，可手动选用"
+                            elif video_spec.get("matchFrames") and not continuity.matching_take_is_current(p, s, video_spec):
+                                message = "衔接设置已变更，结果已加入镜头版本，可手动选用"
+                            elif job["kind"] == "lipsync":
                                 ref = read_json(folder / "input.json")["recording"]
                                 take.update(source="万相 · 录音对口型", lipSync=ref)
                                 if (s.get("voiceReference") or {}).get("id") == ref["id"] and s["selected"] == ref["baseSelected"]:
@@ -840,7 +893,8 @@ class Agent:
                         if [a["id"] for a in assets] != ids:
                             raise Problem("草案的资产图清单与任务不匹配，请核对本次素材。")
                         if assets:
-                            assignments = board_shot_assets(assets, script, src, manifest.get("requireAllAssets", False))
+                            assignments = board_shot_assets(assets, script, src, manifest.get("requireAllAssets", False),
+                                                            manifest.get("promptCharacters"))
                             for shot, asset_ids in zip(shots, assignments):
                                 shot["assetIds"] = asset_ids
                         brief = {k: manifest[k] for k in BRIEF_FIELDS if k in manifest}
@@ -857,6 +911,12 @@ class Agent:
                         if snapshot.get("previousShots") and out.get("contextId") != snapshot["contextId"]:
                             raise Problem("请参考本轮前镜资料，并在 result.json 中返回对应的 contextId。")
                         data = {"prompt": prompt}
+                        if "promptCharacters" in snapshot:
+                            characters = snapshot["promptCharacters"]
+                            issue = prompt_name_issue(prompt, characters)
+                            if issue:
+                                raise CharacterPromptProblem(issue + "请用本镜的人物原名写明动作。")
+                            data["promptCharacters"] = characters
                         if snapshot.get("contextId") and out.get("contextId") == snapshot["contextId"]:
                             data["contextId"] = snapshot["contextId"]
                     data["sourceDigest"] = digest
@@ -866,8 +926,11 @@ class Agent:
                                     (json.dumps(data, ensure_ascii=False), jid))
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 # The agent may still be writing or correcting its file.
-                if job["status"] != "ready":
-                    self.store.set_job(jid, "paused", f"等待会话补全结果：{str(exc)[:160]}", expected=job["status"])
+                if job["status"] != "ready" or isinstance(exc, CharacterPromptProblem):
+                    message = f"等待会话补全结果：{str(exc)[:160]}"
+                    if job["status"] != "paused" or job["message"] != message:
+                        saved_draft = job["result"] if job["kind"] in ("board", "prompt") else None
+                        self.store.set_job(jid, "paused", message, result=saved_draft, expected=job["status"])
 
     def adopt(self, jid):
         with self.store.db(write=True) as con:
@@ -897,11 +960,14 @@ class Agent:
                     edit_project(p, brief)
                 p.update(script=out["script"], shots=out["shots"], briefAssetIds=ids)
             else:
+                shot = shot_by_id(p, job["shot"])
                 if "contextId" in out:
                     history = continuity.previous_shots(self.store, p, job["shot"])
-                    if continuity.signature(history) != out["contextId"]:
-                        raise Problem("前镜的顺序、版本或提示词已更新，请按当前分镜重新生成提示词。", 409)
-                shot = shot_by_id(p, job["shot"])
+                    next_head = continuity.adjacent_versions(p, job["shot"])["next"] if history else None
+                    if continuity.shot_signature(history, p, shot, next_head) != out["contextId"]:
+                        raise Problem("前镜的顺序、版本、后镜首帧或本镜资料已更新，请按当前分镜重新生成提示词。", 409)
+                if "promptCharacters" in out and out["promptCharacters"] != prompt_characters(shot_assets(p, shot)):
+                    raise Problem("本镜的人物资产或名称已变更，请按当前人物重新生成提示词。", 409)
                 shot["prompt"] = out["prompt"]
                 if "contextId" in out:
                     shot["promptContext"] = {"history": out["contextId"], "text": hashlib.sha256(out["prompt"].encode()).hexdigest()}

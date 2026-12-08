@@ -4,7 +4,7 @@ const states = {starting:"正在连接", sending:"正在发送创作资料", res
 const toolStates = {pending:"等待", in_progress:"进行中", completed:"完成", failed:"失败"};
 const choices = {proceed_once:"允许一次", cancel:"拒绝", proceed_always:"总是允许"};
 
-export function createChat(api, esc, report, onRemoved) {
+export function createChat(api, esc, report, onRemoved, updateHeader) {
   const input = $("#chat-input"), stream = $("#chat-stream"), permissions = $("#chat-permissions");
   let job = null, state = null, timer = null, polling = false, posting = false;
   let permissionKey = "", messageKey = "", epoch = 0, changes = 0;
@@ -68,9 +68,9 @@ export function createChat(api, esc, report, onRemoved) {
     polling = posting = false;
   }
 
-  async function readChat(id, current) {
+  async function readChat(id, current, includeAsset=false) {
     try {
-      return await api("/api/jobs/" + id + "/chat");
+      return await api("/api/jobs/" + id + "/chat" + (includeAsset ? "?asset=1" : ""));
     } catch (error) {
       if (current !== epoch) return;
       if (error.status !== 404) throw error;
@@ -97,14 +97,19 @@ export function createChat(api, esc, report, onRemoved) {
     job = target;
     const current = epoch;
     $("#chat-title").textContent = title;
+    updateHeader();
     input.value = drafts.get(job.id) || "";
     messageKey = permissionKey = "";
     stream.replaceChildren();
     permissions.replaceChildren();
     controls();
     const path = "/api/jobs/" + target.id + "/chat";
-    const data = await readChat(target.id, current);
+    const data = await readChat(target.id, current, target.kind === "image");
     if (current !== epoch) return;
+    if (data.assetName && data.assetName !== job.assetName) {
+      job = {...job, assetName:data.assetName};
+      updateHeader();
+    }
     render(data);
     timer = setInterval(() => refresh().catch(report), 800);
     if (target.status === "running" && data.phase === "offline" && !data.messages.length) {
@@ -162,5 +167,5 @@ export function createChat(api, esc, report, onRemoved) {
     }
     post("decision", {id:item.id, option:option.optionId, answers});
   });
-  return {open, leave, historyMessages, get id() { return job?.id; }};
+  return {open, leave, historyMessages, get id() { return job?.id; }, get target() { return job; }};
 }

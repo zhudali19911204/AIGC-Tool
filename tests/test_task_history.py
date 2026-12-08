@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from app import create_app
+from studio.assets import add_asset
 from studio.store import new_shot
 
 
@@ -28,6 +29,22 @@ class TaskHistoryTests(unittest.TestCase):
         folder = self.root / "runs" / jid
         folder.mkdir(exist_ok=True)
         (folder/name).write_text(json.dumps(data), "utf-8")
+
+    def test_image_conversation_title_comes_from_the_requested_asset(self):
+        jid = self.store.add_job(self.source, None, "image", "")
+        chat = f"/api/jobs/{jid}/chat"
+        self.assertEqual(self.client.get(chat + "?asset=1").json["assetName"], "")
+        with self.store.db(write=True) as db:
+            add_asset(db, jid, {"name": "库中场景", "category": "scene", "prompt": ""}, f"media/{jid}.png", "测试")
+        self.run_file(jid, "input.json", {"name": "生成时的场景"})
+        self.assertEqual(self.client.get(chat + "?asset=1").json["assetName"], "生成时的场景")
+        self.assertNotIn("assetName", self.client.get(chat).json)
+        self.store.set_job(jid, "done", "已加入资产库")
+        self.assertEqual(self.client.delete("/api/projects/" + self.source, headers=self.headers).status_code, 200)
+        archive = f"/api/history/{jid}/archive"
+        self.assertEqual(self.client.get(archive).json["assetName"], "生成时的场景")
+        self.run_file(jid, "input.json", [])
+        self.assertEqual(self.client.get(archive).json["assetName"], "库中场景")
 
     def test_adopting_opens_new_project_and_history_keeps_both_owners(self):
         project = self.store.read(self.source)

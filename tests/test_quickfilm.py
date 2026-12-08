@@ -48,7 +48,7 @@ class QuickFilmTests(unittest.TestCase):
         meta = quickfilm.read(folder / "input.json")
         count = sum(map(len, meta["segments"]))
         return {"script": "小梅走进庭院拜年。", "shots":[
-            {"title": f"镜头 {i+1}", "prompt": "主体走入画面。", "line": f"祝福{i+1}",
+            {"title": f"镜头 {i+1}", "prompt": "小梅走入画面。", "line": f"祝福{i+1}",
              "images": [2,1] if i % 2 == 0 else [1]} for i in range(count)]}
 
     def test_isolated_start_upload_references_and_retries(self):
@@ -172,12 +172,19 @@ class QuickFilmTests(unittest.TestCase):
                             f"sine=frequency=300:duration={duration}", "-c:v","libx264","-c:a","aac",str(dest)])
         with patch.dict(os.environ, {"BAILIAN_TOKEN_PLAN_API_KEY":"sk-sp-offline-test"}), \
              patch.object(wan_tool, "remote", side_effect=model), patch.object(wan_tool, "download", side_effect=download):
+            board = self.board(folder)
+            board["shots"][0]["prompt"] = "一名年轻女子走入画面。"
+            wan_tool.atomic_json(folder / "board.json", board)
+            self.assertEqual(quickfilm.main(folder,1),1)
+            self.assertFalse((folder/"locked-board.json").exists())
+            self.assertEqual(submissions,[])
+            wan_tool.atomic_json(folder/"board.json",self.board(folder))
             self.assertEqual(quickfilm.main(folder, 1), 0)
             # A resumed command and an interrupted final assembly reuse the same paid tasks.
             self.assertEqual(quickfilm.main(folder, 1), 0)
             self.assertEqual(quickfilm.main(folder, 2), 1)
             self.assertEqual(submissions, [6])
-            previous = "主体走入画面。"
+            previous = "小梅走入画面。"
             for number in range(2,7):
                 stage = folder / f"part-{number:02}"
                 context = quickfilm.read(stage / "continuity.json")
@@ -190,7 +197,12 @@ class QuickFilmTests(unittest.TestCase):
                 self.assertEqual(context["previousShots"][-1]["prompt"], previous)
                 self.assertEqual(blocks[-1]["mimeType"], "image/jpeg")
                 self.assertEqual(len(context["plannedShots"]), 1)
-                previous = f"承接庭院结尾，第{number}镜继续动作。"
+                if number == 2:
+                    wan_tool.atomic_json(stage/"directions.json",{"contextId":context["contextId"],"prompts":[
+                        {"id": context["plannedShots"][0]["id"],"prompt":"她转过身来。"}]})
+                    self.assertEqual(quickfilm.main(folder,number),1)
+                    self.assertEqual(submissions,[6])
+                previous = f"承接庭院结尾，第{number}镜小梅继续动作。"
                 prompts = [{"id":context["plannedShots"][0]["id"], "prompt":previous}]
                 wan_tool.atomic_json(stage / "directions.json", {"contextId": context["contextId"], "prompts": prompts})
                 if number == 6:

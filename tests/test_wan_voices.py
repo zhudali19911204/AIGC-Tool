@@ -150,8 +150,8 @@ class WanVoiceTests(unittest.TestCase):
         context = json.loads(prompt_attachments(folder, True)[0]["resource"]["text"])
         self.assertEqual([r["speaker"] for r in context["voiceCast"]], ["阿晴", "小林"])
         self.assertNotIn("voice", context["voiceCast"][0])
-        board = {"script":"两人相遇", "shots":[{"prompt":"挥手","images":[2],"line":"小林：来了。"},
-                                             {"prompt":"点头","images":[2,1],"line":"阿晴：好。"}]}
+        board = {"script":"两人相遇", "shots":[{"prompt":"小林挥手","images":[2],"line":"小林：来了。"},
+                                             {"prompt":"小林停步，阿晴点头","images":[2,1],"line":"阿晴：好。"}]}
         project = quickfilm.storyboard(meta, board, jid)
         parts = quickfilm.requests_for(meta, project)
         self.assertEqual([[(r["speaker"], r["image"]) for r in part["voiceCast"]] for part in parts],

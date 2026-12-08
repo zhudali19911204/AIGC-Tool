@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import continuity, export, wan_cast, wan_tool
-from .assets import describe_assets, shot_image_ids
+from .assets import CHARACTER_DIRECTIONS, describe_assets, prompt_characters, shot_image_ids
 from .store import Problem, QUALITIES, RATIOS, new_project, new_shot, pick, quick_shot_id, seconds, selected_assets, string
 
 
@@ -47,7 +47,8 @@ def inputs(con, spec):
     segments = [[duration] for duration in divide(total, max(1, (total + 2) // 5))]
     name = spec["name"] or (spec["brief"][:24] if spec["brief"] else assets[0]["name"][:36] + " · 短片")
     meta = {**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segments": segments,
-            "has_reference": True, "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]}
+            "has_reference": True, "promptCharacters": prompt_characters(rows),
+            "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]}
     if "cast" in meta:
         roles = wan_cast.selection(con, meta.pop("cast"), {r["id"]: r for r in rows})
         wan_cast.for_images(roles, {})  # Named speakers without an image are included in every part.
@@ -69,7 +70,7 @@ COMMANDS
 收到带 part 和 plannedShots 的资料时，逐镜观察前段视频的开头、中段和收尾，结合对应的已用提示词更新 plannedShots 中各镜的提示词。
 依 plannedShots 的 ID 和顺序写 part-NN/directions.json，格式为 {"contextId":"本轮资料中的 contextId","prompts":[{"id":"镜头ID","prompt":"完整提示词"}]}。
 沿用分镜时长、人物、场景和台词，只执行这一段相应的命令。
-最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。"""
+最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。""" + CHARACTER_DIRECTIONS
 
 
 def storyboard(meta, raw, run_id):
@@ -91,6 +92,9 @@ def storyboard(meta, raw, run_id):
         shot = new_shot({**src, "duration": duration})
         if not shot["prompt"]:
             raise Problem(f"镜头 {i} 缺少视频提示词。")
+        issue = wan_tool.prompt_name_issue(shot["prompt"], meta.get("promptCharacters"), asset_ids, f"第 {i} 镜")
+        if issue:
+            raise Problem(issue + "请在 board.json 中用人物原名写明动作。")
         shot["id"] = quick_shot_id(run_id, i)
         shot["assetIds"] = asset_ids
         included.update(images)
@@ -209,6 +213,9 @@ def apply_part_directions(part, shots):
     for shot, row in zip(shots, rows):
         if not isinstance(row, dict) or row.get("id") != shot["id"] or not string(row.get("prompt", "")):
             raise Problem("本段需要按原分镜顺序提供每个镜头的 ID 和完整提示词。")
+        issue = wan_tool.prompt_name_issue(row["prompt"], context.get("promptCharacters"), shot["assetIds"], f"「{shot['title']}」")
+        if issue:
+            raise Problem(issue + "请修正本段 directions.json。")
         shot["prompt"] = row["prompt"].strip()
 
 

@@ -38,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, export, history, quickfilm, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -153,6 +153,15 @@ def create_app(data_dir):
         if not row:
             raise Problem("找不到这张资产图。", 404)
         return dict(row)
+
+    def image_task_name(jid):
+        manifest = history.saved_document(store.root / "runs" / jid / "input.json")
+        name = manifest.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        with store.db() as con:
+            asset = con.execute("SELECT name FROM image_assets WHERE id=?", (jid,)).fetchone()
+        return asset["name"] if asset else ""
 
     @app.get("/api/assets")
     def library():
@@ -306,6 +315,21 @@ def create_app(data_dir):
         data = body()
         return jsonify(store.delete_shots(pid, [sid] if sid is not None else data.get("ids"), data.get("revision")))
 
+    @app.get("/api/projects/<pid>/shots/<sid>/cut-frame/<side>")
+    def preview_cut_frame(pid, sid, side):
+        if side not in ("previous", "next"):
+            raise Problem("请选择前镜尾帧或后镜首帧。")
+        revision = request.args.get("revision", type=int)
+        if revision is None:
+            raise Problem("需要当前项目版本。")
+        with store.db() as con:
+            project = store.get(con, pid, revision)
+        source = continuity.adjacent_versions(project, sid)[side]
+        if not source or any(source[k] != request.args.get(k) for k in ("shot", "take")):
+            raise Problem("相邻镜头或版本已变更，请重新打开衔接预览。", 409)
+        path = continuity.cut_frame(store, source, side, project["ratio"], project["quality"])
+        return send_file(path, mimetype="image/jpeg")
+
     @app.post("/api/projects/<pid>/upload")
     def upload(pid):
         p = store.read(pid)
@@ -367,7 +391,8 @@ def create_app(data_dir):
     def start_job(pid):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
-                           d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"))
+                           d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
+                           d.get("matchFrames"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -401,7 +426,10 @@ def create_app(data_dir):
             notice = ""
         except (OSError, ValueError, KeyError, TypeError):
             messages, notice = [], "这条任务的对话文件暂时无法读取。"
-        return jsonify(messages=messages, notice=notice, script=draft.get("script") or draft.get("prompt"))
+        record = dict(messages=messages, notice=notice, script=draft.get("script") or draft.get("prompt"))
+        if job["kind"] == "image":
+            record["assetName"] = image_task_name(jid)
+        return jsonify(record)
 
     @app.delete("/api/jobs/<jid>")
     def delete_job(jid):
@@ -436,7 +464,10 @@ def create_app(data_dir):
 
     @app.get("/api/jobs/<jid>/chat")
     def chat(jid):
-        return jsonify(agent.chat(jid))
+        snapshot = agent.chat(jid)
+        if request.args.get("asset") == "1" and store.job(jid)["kind"] == "image":
+            snapshot["assetName"] = image_task_name(jid)
+        return jsonify(snapshot)
 
     @app.post("/api/jobs/<jid>/chat/connect")
     def connect_chat(jid):

@@ -9,9 +9,10 @@ from PIL import Image
 
 from app import create_app
 from studio import continuity, export, wan_tool
+from studio.assets import add_asset
 from studio.chat import Conversation
 from studio.store import Problem, quick_shot_id, uid
-from studio.vision import prompt_attachments
+from studio.vision import prompt_attachments, visual_turns
 
 
 @unittest.skipUnless(export.ffmpeg(), "需要 FFmpeg")
@@ -19,7 +20,8 @@ class ContinuityTests(unittest.TestCase):
     def setUp(self):
         area = tempfile.TemporaryDirectory()
         self.addCleanup(area.cleanup)
-        self.store, self.agent = create_app(area.name).extensions["studio"]
+        self.app = create_app(area.name)
+        self.store, self.agent = self.app.extensions["studio"]
         self.pid = self.store.list_projects()[0]["id"]
         self.p = self.store.read(self.pid)
         self.a, self.b, self.c, self.d = self.p["shots"]
@@ -41,11 +43,201 @@ class ContinuityTests(unittest.TestCase):
         with self.store.db(write=True) as db:
             self.store.put(db, self.p)
 
-    def job(self, kind="prompt", shot=None):
+    def job(self, kind="prompt", shot=None, **options):
         with patch.object(self.agent, "require_ready"), patch.object(self.agent, "launch") as launch:
-            jid = self.agent.create(self.pid, kind, (shot or self.c)["id"])
+            jid = self.agent.create(self.pid, kind, (shot or self.c)["id"], **options)
             launch.assert_called_once()
         return jid, self.store.root / "runs" / jid
+
+    def attach(self, shot, images):
+        paths = []
+        with self.store.db(write=True) as db:
+            for name, category, color in images:
+                aid = uid()
+                file = f"media/{aid}.png"
+                path = self.store.asset(file)
+                Image.new("RGB", (320, 320), color).save(path)
+                add_asset(db, aid, dict(name=name, category=category, prompt=name), file, "本地导入")
+                shot["assetIds"].append(aid)
+                paths.append(path)
+            self.store.put(db, self.p)
+        return paths
+
+    def test_middle_shot_freezes_both_cut_frames_for_prompt_and_wan(self):
+        following = {**self.take, "id":uid()}
+        self.c.update(takes=[following], selected=following["id"], duration=2)
+        self.b["reference"] = "demo/door.jpg"
+        assets = self.attach(self.b, [("大力","character","red"), ("女主柳如烟","character","blue"), ("公司停车场","scene","green")])
+        line = "大力从女主柳如烟手中接过杯子，然后转身。"
+        originals = [self.store.asset(self.b["reference"]).read_bytes(), *[path.read_bytes() for path in assets]]
+        with self.store.db(write=True) as db:
+            p = self.store.put(db, self.p)
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]},
+                  "next":{"shot":self.c["id"], "take":following["id"]}}
+        frame_bytes = {}
+        client = self.app.test_client()
+        for side, color in (("previous", 2), ("next", 0)):
+            path = f"/api/projects/{self.pid}/shots/{self.b['id']}/cut-frame/{side}"
+            with client.get(path, query_string={**choice[side], "revision":p["revision"]}) as response:
+                self.assertEqual(response.status_code, 200)
+                frame_bytes[side] = response.data
+            with Image.open(BytesIO(frame_bytes[side])) as image:
+                self.assertEqual(image.size, export.dimensions(p["ratio"], p["quality"]))
+                pixel = image.getpixel((image.width//2, image.height//2))
+                self.assertGreater(pixel[color], 225)
+                self.assertLess(sum(pixel)-pixel[color], 40)
+        prompt_id, prompt_dir = self.job(shot=self.b)
+        blocks = prompt_attachments(prompt_dir, True)
+        context = json.loads(blocks[0]["resource"]["text"])
+        self.assertEqual(context["frameNeighbors"]["next"]["version"], 1)
+        self.assertEqual([base64.b64decode(b["data"]) for b in blocks[-2:]], list(frame_bytes.values()))
+        self.assertEqual([base64.b64decode(b["data"]) for b in blocks[1:5]], originals)
+        wan_tool.atomic_json(prompt_dir / "result.json", {"contextId":context["contextId"], "prompt":line})
+        self.agent.sync(self.store.job(prompt_id))
+        adopted = self.agent.adopt(prompt_id)
+        self.assertFalse(self.agent.prepare(adopted, "video", self.b["id"])[0]["requireContinuityPrompt"])
+        _, normal_folder = self.job("video", self.b)
+        normal_spec = json.loads((normal_folder / "input.json").read_text("utf8"))
+        normal_media = wan_tool.payload(normal_folder, normal_spec)["input"]["media"]
+        self.assertEqual([item["type"] for item in normal_media], ["reference_image"] * 4)
+        self.assertEqual([base64.b64decode(m["url"].split(",")[1]) for m in normal_media], originals)
+        adopted["shots"][2]["selected"] = None
+        self.assertTrue(self.agent.prepare(adopted, "video", self.b["id"])[0]["requireContinuityPrompt"])
+        adopted["shots"][2]["selected"] = following["id"]
+        adopted["shots"][1]["visual"] = "修改中间镜头的动作"
+        self.assertTrue(self.agent.prepare(adopted, "video", self.b["id"])[0]["requireContinuityPrompt"])
+        jid, folder = self.job("video", self.b, match_frames=choice)
+        req = json.loads((folder/"input.json").read_text("utf8"))
+        self.store.update(self.pid, lambda p:p["shots"][2].update(selected=None))
+        wan_tool.atomic_json(folder/"continuity-prompt.json", {"contextId":req["contextId"], "prompt":line})
+        with patch.object(wan_tool, "remote", return_value={"output":{"task_id":"local-fixture"}}) as remote:
+            for _ in range(2):
+                self.assertEqual(wan_tool.submit_once(folder, "local-test", req), "local-fixture")
+            remote.assert_called_once()
+            sent = remote.call_args.args[2]["input"]
+        self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"] * 6)
+        self.assertEqual([base64.b64decode(m["url"].split(",")[1]) for m in sent["media"]], originals + list(frame_bytes.values()))
+        for n, label in enumerate(req["referenceLabels"], 1):
+            self.assertIn(f"图{n}对应{label}", sent["prompt"])
+        self.assertIn("图5为前镜尾帧", sent["prompt"])
+        self.assertIn("图6为后镜首帧", sent["prompt"])
+        (folder/"video.mp4").write_bytes(self.store.asset(self.take["file"]).read_bytes())
+        wan_tool.atomic_json(folder/"result.json", {"task_id":"local-fixture"})
+        self.agent.sync(self.store.job(jid))
+        updated = self.store.read(self.pid)["shots"][1]
+        self.assertNotEqual(updated["selected"], jid)
+        self.assertEqual(updated["takes"][-1]["frameMatch"]["next"]["take"], following["id"])
+        self.assertEqual(updated["takes"][-1]["referenceLabels"], req["referenceLabels"])
+
+    def test_all_ten_assets_remain_visible_with_one_or_two_cut_frames(self):
+        colors = [(15*i, 180-i*8, 30+i*10) for i in range(10)]
+        originals = self.attach(self.b, [(f"场景{i}", "scene", color) for i, color in enumerate(colors, 1)])
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]}, "next":None}
+        for cuts in (1, 2):
+            if cuts == 2:
+                self.store.update(self.pid, lambda p:p["shots"][2].update(takes=[self.take], selected=self.take["id"]))
+                choice["next"] = {"shot":self.c["id"], "take":self.take["id"]}
+            _, folder = self.job("video", self.b, match_frames=choice)
+            data = json.loads((folder/"input.json").read_text("utf8"))
+            sent = wan_tool.payload(folder, data)["input"]
+            self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"] * 10)
+            pictures = [base64.b64decode(m["url"].split(",")[1]) for m in sent["media"]]
+            singles = 9 - cuts
+            self.assertEqual(pictures[:singles], [path.read_bytes() for path in originals[:singles]])
+            with Image.open(BytesIO(pictures[singles])) as sheet:
+                self.assertEqual(sheet.width, sheet.height * (10 - singles))
+                for i, color in enumerate(colors[singles:]):
+                    pixel = sheet.getpixel(((2*i+1)*sheet.height//2, sheet.height//2))
+                    self.assertLess(max(abs(x-y) for x,y in zip(color,pixel)), 5)
+            self.assertEqual(pictures[singles+1], (folder/"previous-frame.jpg").read_bytes())
+            if cuts == 2:
+                self.assertEqual(pictures[-1], (folder/"next-frame.jpg").read_bytes())
+            self.assertIn("、".join(data["referenceLabels"][singles:]), sent["prompt"])
+            (folder/data["refs"][-1]).unlink()
+            wan_tool.atomic_json(folder/"continuity-prompt.json", {"contextId":data["contextId"], "prompt":"车辆缓缓驶过。"})
+            with patch.object(wan_tool, "remote") as remote, self.assertRaises(FileNotFoundError):
+                wan_tool.submit_once(folder, "local-test", data)
+            remote.assert_not_called()
+
+    def test_no_assets_locks_both_frames_and_changed_selection_keeps_old_take(self):
+        self.store.update(self.pid, lambda p:p["shots"][2].update(takes=[self.take], selected=self.take["id"]))
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]}, "next":{"shot":self.c["id"], "take":self.take["id"]}}
+        jid, folder = self.job("video", self.b, match_frames=choice)
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        media = wan_tool.payload(folder, spec)["input"]["media"]
+        self.assertEqual([m["type"] for m in media], ["first_frame", "last_frame"])
+        self.store.update(self.pid, lambda p:p["shots"][1].update(reference="demo/door.jpg"))
+        (folder/"video.mp4").write_bytes(self.store.asset(self.take["file"]).read_bytes())
+        wan_tool.atomic_json(folder/"result.json", {"task_id":"local-test"})
+        self.agent.sync(self.store.job(jid))
+        s = self.store.read(self.pid)["shots"][1]
+        self.assertIsNone(s["selected"])
+        self.assertEqual(s["takes"][-1]["id"], jid)
+        self.assertIn("参考图已变更", self.store.job(jid)["message"])
+
+    def test_one_cut_keeps_the_selected_assets_when_resuming_an_older_run(self):
+        originals = self.attach(self.b, [("大力","character","red"), ("女主柳如烟","character","blue"), ("公司停车场","scene","green")])
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]}, "next":None}
+        jid, folder = self.job("video", self.b, match_frames=choice)
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        missing = {**spec, "refs":spec["refs"][:-1], "referenceLabels":spec["referenceLabels"][:-1]}
+        with self.assertRaisesRegex(ValueError, "选定的参考图不一致"):
+            wan_tool.payload(folder, missing)
+        del spec["referenceSelection"]
+        spec["referenceText"] = "从给定首帧开始，承接人物动作与运动方向。"
+        wan_tool.atomic_json(folder/"input.json", spec)
+        (folder/"wan_tool.py").write_text("# fixture for the previous worker", encoding="utf8")
+        with patch.object(self.agent, "require_ready"), patch.object(self.agent, "cli", return_value=["local-fixture"]), \
+             patch.object(self.agent, "key", return_value="local-test"), patch("studio.agent.process_alive", return_value=False), \
+             patch("studio.agent.subprocess.Popen") as popen, patch("studio.agent.Conversation"):
+            popen.return_value.pid = 1_000_000_000
+            self.agent.launch(jid)
+        self.assertEqual((folder/"wan_tool.py").read_bytes(), (self.store.resources/"studio/wan_tool.py").read_bytes())
+        self.assertEqual(json.loads((folder/"input.json").read_text("utf8")), spec)
+        wan_tool.atomic_json(folder/"continuity-prompt.json", {"contextId":spec["contextId"], "prompt":"大力和女主柳如烟走过停车场。"})
+        with patch.object(wan_tool, "remote", return_value={"output":{"task_id":"existing-task"}}) as remote:
+            self.assertEqual(wan_tool.submit_once(folder, "local-test", spec), "existing-task")
+            sent = remote.call_args.args[2]["input"]
+            self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"] * 4)
+            expected = [path.read_bytes() for path in originals] + [(folder/"previous-frame.jpg").read_bytes()]
+            self.assertEqual([base64.b64decode(m["url"].split(",")[1]) for m in sent["media"]], expected)
+            self.assertIn("图4为前镜尾帧", sent["prompt"])
+            self.assertNotIn(spec["referenceText"], sent["prompt"])
+            (folder/spec["refs"][0]).unlink()
+            self.assertEqual(wan_tool.submit_once(folder, "local-test", spec), "existing-task")
+            remote.assert_called_once()
+
+    def test_one_sided_continuation_and_changed_or_missing_neighbor(self):
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]}, "next":None}
+        _, folder = self.job("video", self.b, match_frames=choice)
+        data = json.loads((folder/"input.json").read_text("utf8"))
+        media = wan_tool.payload(folder, data)["input"]["media"]
+        self.assertEqual([m["type"] for m in media], ["first_frame"])
+        # A shot longer than its source holds the last decoded (white) frame at the cut.
+        longer = dict(data["frameNeighbors"]["previous"], duration=6)
+        with Image.open(continuity.cut_frame(self.store, longer, "previous", data["ratio"], data["quality"])) as frame:
+            self.assertGreater(min(frame.getpixel((frame.width//2, frame.height//2))), 230)
+        with self.assertRaisesRegex(Problem, "相邻镜头"):
+            self.job("video", self.c, match_frames=choice)
+        with self.assertRaisesRegex(Problem, "参考音色"):
+            self.job("video", self.b, match_frames=choice, cast=[{"speaker":"人物"}])
+        self.store.update(self.pid, lambda p:p["shots"][0].update(selected=p["shots"][0]["takes"][0]["id"]))
+        with self.assertRaisesRegex(Problem, "选用版本已变更"):
+            self.job("video", self.b, match_frames=choice)
+
+    def test_full_image_batch_identifies_the_two_anchor_images(self):
+        self.c.update(takes=[self.take], selected=self.take["id"])
+        with self.store.db(write=True) as db:
+            self.store.put(db, self.p)
+        _, folder = self.job("prompt", self.b)
+        data = json.loads((folder/"input.json").read_text("utf8"))
+        data.update(refs=[f"ref-{n}.jpg" for n in range(1,11)], referenceLabels=["外观"]*10, has_reference=True)
+        for name in data["refs"]:
+            (folder/name).write_bytes((folder/"previous-frame.jpg").read_bytes())
+        wan_tool.atomic_json(folder/"input.json", data)
+        turns = visual_turns("/studio-task", prompt_attachments(folder, True))
+        self.assertEqual([sum(b["type"] == "image" for b in turn) for turn in turns], [3, 10])
+        self.assertIn("前镜尾帧、后镜首帧", turns[0][0]["text"])
 
     def test_selected_version_text_and_actual_first_middle_cut_end_sent_and_frozen(self):
         _, folder = self.job()

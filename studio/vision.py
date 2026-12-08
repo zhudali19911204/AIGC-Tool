@@ -119,7 +119,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     videos = [row for row in history if row.get("file")]
     if any(not row.get("sheet") or not row.get("row") for row in videos):
         raise Problem("前镜视频的画面表不完整，请重新生成本镜提示词。", 409)
-    if (names or videos) and not can_send_images:
+    neighbors = data.get("frameNeighbors", {})
+    if (names or videos or neighbors) and not can_send_images:
         raise Problem("当前 Qwen Code 未提供图片输入能力，请更新 Qwen Code 后继续本任务。", 422)
     if board:
         fields = ("assets", "target")
@@ -128,6 +129,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     else:
         fields = ("shot",)
     context = {k: data[k] for k in ("name", "brief", "style", "ratio", "quality", "referenceLabels", *fields)}
+    if "shot" in context and data.get("promptCharacters"):
+        context["shot"]["characterNames"] = list(data["promptCharacters"].values())
     sheets = []
     if board and len(names) > INLINE_IMAGES:
         sheets = board_sheet_groups(len(names))
@@ -153,6 +156,12 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["previousShots"] = [{k:v for k,v in row.items() if k != "file"} for row in history]
     if videos:
         context["historyLayout"] = "本镜参考图依 referenceLabels 排列。历史画面表依 sheet 编号，row 从上到下，每行从左到右为开头、中段和收尾。"
+    if neighbors:
+        context["frameNeighbors"] = {side: {k: src[k] for k in ("number", "version", "title")}
+                                     for side, src in neighbors.items() if src}
+        context["frameLayout"] = "画面表之后，依次附上清单中已有的 previous（前镜尾帧）和 next（后镜首帧）。"
+        if data.get("matchFrames") and names:
+            context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。用真实人物和场景名称写动作，由工作台按最终提交顺序补充图号。"
     for key in ("contextId", "part", "plannedShots"):
         if key in data:
             context[key] = data[key]
@@ -173,6 +182,9 @@ def prompt_attachments(folder, can_send_images, manifest=None):
                 raise Problem("前镜画面表文件名无效，请重新准备本镜任务。", 409)
             path = folder / "frame-cache" / shared
         parts.append(image_block(path, f"前镜视频画面表 {n}"))
+    for side, label in (("previous", "前镜尾帧"), ("next", "后镜首帧")):
+        if neighbors.get(side):
+            parts.append(image_block(folder / f"{side}-frame.jpg", label))
     return parts
 
 
@@ -189,7 +201,10 @@ def visual_turns(text, parts):
         return [final]
     context = json.loads(parts[0]["resource"]["text"])
     split = 1+len(context["referenceLabels"])
-    sheets = parts[split:]
+    neighbors = context.get("frameNeighbors", {})
+    labels = [label for side, label in (("previous", "前镜尾帧"), ("next", "后镜首帧")) if neighbors.get(side)]
+    end = len(parts) - len(labels)
+    sheets, frames = parts[split:end], parts[end:]
     turns = []
     editing = context.get("kind") == "autocut"
     label = "剪辑素材画面表" if editing else "历史画面表"
@@ -201,5 +216,16 @@ def visual_turns(text, parts):
                        "本轮只确认收到资料并结束回复，等待工作台发送本镜的创作指令。\n" + json.dumps(rows, ensure_ascii=False))
         turns.append([{"type":"text","text":instruction}, *batch])
     context["historyLayout"] = f"{label}已在本会话前置消息中依序发送。本条消息所附图片按 referenceLabels 排列。"
+    if frames and split - 1 + len(frames) > INLINE_IMAGES:
+        note = "本批最后的单帧图片依次为" + "、".join(labels) + "。记住切点的动作与构图。"
+        if turns and len(turns[-1]) - 1 + len(frames) <= INLINE_IMAGES:
+            turns[-1][0]["text"] += "\n" + note
+            turns[-1].extend(frames)
+        else:
+            turns.append([{"type":"text", "text":note+" 本轮只确认收到资料，等待创作指令。"}, *frames])
+        context["frameLayout"] = "、".join(labels) + "已在前置消息中按顺序发送。"
+        frames = []
+    elif frames:
+        context["frameLayout"] = "本镜参考图之后，最后的单帧图片依次为" + "、".join(labels) + "。"
     parts[0]["resource"]["text"] = json.dumps(context, ensure_ascii=False)
-    return [*turns, final[:split+1]]
+    return [*turns, final[:split+1]+frames]

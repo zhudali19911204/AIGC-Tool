@@ -13,7 +13,10 @@ import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection, IncompleteRead
+from io import BytesIO
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 
 ORIGIN = "https://token-plan.cn-beijing.maas.aliyuncs.com"
@@ -72,8 +75,28 @@ def redact_urls(message):
     return re.sub(r"""(?:https?|oss)://[^\s"'<>]+""", "[素材地址]", message)
 
 
+def prompt_name_issue(prompt, characters, asset_ids=None, label="本镜"):
+    """Check the generated prose before reference labels or voice instructions are appended."""
+    if not characters:
+        return ""
+    selected = characters if asset_ids is None else asset_ids
+    required = list(dict.fromkeys(characters[i] for i in selected if i in characters))
+    if not required:
+        return ""
+    patterns = []
+    for name in sorted(set(characters.values()), key=len, reverse=True):
+        start = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", name) else ""
+        end = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", name) else ""
+        patterns.append(start + re.escape(name) + end)
+    mentioned = set(re.findall("|".join(patterns), prompt if isinstance(prompt, str) else ""))
+    missing = [f"「{name}」" for name in required if name not in mentioned]
+    return f"{label}提示词正文缺少人物资产名{'、'.join(missing)}。" if missing else ""
+
+
 def voice_prompt(request):
     cast = request.get("voiceCast") or []
+    if cast and request.get("matchFrames"):
+        raise ValueError("参考音色须使用普通视频生成模式。")
     voices = list(dict.fromkeys(r["voice"] for r in cast))
     if len(voices) > 5:
         raise ValueError("一次万相生成最多使用 5 种参考音色。")
@@ -110,25 +133,83 @@ def voice_links(folder, voices):
     return result["links"]
 
 
+def image_media(folder, names, kind="reference_image"):
+    paths = [folder / Path(name).name for name in names]
+    if len(paths) == 1:
+        raw = paths[0].read_bytes()
+        mime = "image/png" if paths[0].suffix.lower() == ".png" else "image/jpeg"
+    else:
+        # At the ten-image limit the last two or three assets share a strip.
+        # Keep both cut frames and the other assets at their original resolution.
+        cell = 1024
+        sheet = Image.new("RGB", (cell * len(paths), cell), "#252525")
+        for column, path in enumerate(paths):
+            with Image.open(path) as source:
+                tile = ImageOps.contain(ImageOps.exif_transpose(source).convert("RGBA"),
+                                        (cell, cell), Image.Resampling.LANCZOS)
+                sheet.paste(tile, (column * cell + (cell - tile.width)//2, (cell - tile.height)//2), tile)
+        buffer = BytesIO()
+        sheet.save(buffer, format="JPEG", quality=94)
+        raw, mime = buffer.getvalue(), "image/jpeg"
+    if not raw:
+        raise ValueError("参考图文件为空，请检查本镜的素材。")
+    return {"type": kind, "url": f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")}
+
+
+def matched_images(folder, request):
+    neighbors = request.get("frameNeighbors", {})
+    if not neighbors.get("previous"):
+        raise ValueError("衔接模式需要上一镜的尾帧。")
+    anchors = [("previous-frame.jpg", "first_frame", "前镜尾帧", "起始的构图、姿态与运动方向")]
+    if neighbors.get("next"):
+        anchors.append(("next-frame.jpg", "last_frame", "后镜首帧", "结束时的构图与动作落点"))
+    refs, labels = request.get("refs", []), request.get("referenceLabels", [])
+    if len(refs) != len(labels) or len(refs) > 10:
+        raise ValueError("本镜参考图和名称不匹配或超过 10 张，请重新选择。")
+    if not refs:
+        return [image_media(folder, [name], kind) for name, kind, _, _ in anchors], ""
+    media, guide = [], []
+    slots = 10 - len(anchors)
+    for i in range(min(slots, len(refs))):
+        end = len(refs) if i == slots - 1 else i + 1
+        media.append(image_media(folder, refs[i:end]))
+        if end == i + 1:
+            guide.append(f"图{i+1}对应{labels[i]}。")
+        else:
+            guide.append(f"图{i+1}从左到右分别为{'、'.join(labels[i:end])}，每格是一项独立素材。")
+    guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局。成片使用单一连续画面。")
+    for name, _, role, purpose in anchors:
+        media.append(image_media(folder, [name]))
+        guide.append(f"图{len(media)}为{role}，参照它安排本镜{purpose}。")
+    return media, "".join(guide)
+
+
 def payload(folder, request, links=None):
     src = {"prompt": request["prompt"]}
-    media = []
     if request.get("recording") or (folder / "reference-sources.json").is_file():
         raise ValueError("旧版录音视频任务已停用。请在镜头详情生成台词配音。")
-    for name in request.get("refs", []):
-        path = folder / Path(name).name
-        image = base64.b64encode(path.read_bytes()).decode("ascii")
-        mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-        media.append({"type": "reference_image", "url": f"data:{mime};base64," + image})
+    if "referenceSelection" in request:
+        selection = request["referenceSelection"]
+        files = [selection["reference"]] if selection["reference"] else []
+        files.extend(asset["file"] for asset in selection["assets"])
+        expected = [f"ref-{n}{Path(file).suffix}" for n, file in enumerate(dict.fromkeys(files), 1)]
+        if request.get("refs") != expected or len(request.get("referenceLabels", [])) != len(expected):
+            raise ValueError("任务图片清单与本镜选定的参考图不一致，请从当前分镜重新生成。")
     direction, voices = voice_prompt(request)
+    if request.get("matchFrames"):
+        media, guide = matched_images(folder, request)
+        if guide:
+            src["prompt"] += "\n" + guide
+    else:
+        media = [image_media(folder, [name]) for name in request.get("refs", [])]
     if voices:
         if not isinstance(links, list) or len(links) != len(voices) or any(
                 not isinstance(u, str) or not u.startswith("https://") for u in links):
             raise ValueError("角色音色样音不完整，请继续原任务重新准备。")
         media.extend({"type": "reference_audio", "url": link} for link in links)
         src["prompt"] += direction
-        if len(src["prompt"]) > 20000:
-            raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
+    if len(src["prompt"]) > 20000:
+        raise ValueError("画面提示词、素材说明和台词合计超过 20000 字，请缩短后继续。")
     if media:
         src["media"] = media
     return {"model": "wan3.0-video", "input": src, "parameters": {
@@ -165,7 +246,13 @@ def submit_attempt(folder, key, request):
             prompt = refined.get("prompt") if isinstance(refined, dict) else None
             if not isinstance(prompt, str) or not prompt.strip() or refined.get("contextId") != request.get("contextId"):
                 raise ValueError("本镜的新提示词与前镜资料不匹配，请重新参考本次附图。")
-            text = "\n".join(filter(None, [request.get("style"), prompt.strip(), request.get("referenceText")]))
+            issue = prompt_name_issue(prompt, request.get("promptCharacters"))
+            if issue:
+                raise ValueError(issue + "请在 continuity-prompt.json 中用人物原名写明动作后继续。")
+            guidance = request.get("referenceText")
+            if request.get("matchFrames") and request.get("refs"):
+                guidance = None  # The exact image bindings are appended when the Wan media array is built.
+            text = "\n".join(filter(None, [request.get("style"), prompt.strip(), guidance]))
             if len(text) > 20000:
                 raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
             request = {**request, "prompt": text}
@@ -175,7 +262,10 @@ def submit_attempt(folder, key, request):
         links = voice_links(folder, voices) if voices else []
         data = payload(folder, request, links)
         if request.get("kind") == "video":
-            atomic_json(folder / "submitted-prompt.json", {"prompt": data["input"]["prompt"]})
+            record = {"prompt": data["input"]["prompt"]}
+            if request.get("referenceLabels"):
+                record["referenceLabels"] = request["referenceLabels"]
+            atomic_json(folder / "submitted-prompt.json", record)
         ensure_job_exists(folder)
         con.execute("INSERT INTO submission VALUES(1,NULL)")
         con.commit()

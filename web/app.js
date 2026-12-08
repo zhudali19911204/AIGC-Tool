@@ -17,6 +17,7 @@ const tc=n=>pad(Math.floor(n/60))+":"+pad(Math.floor(n)%60);
 const session=$('meta[name="studio-session"]').content;
 const S={p:null,projects:[],sid:null,page:"board",tab:"shot",jobs:[],cfg:{},time:0,playing:false,muted:false};
 const projectPages=["board","brief","chat"];
+const blankBrief={name:"",brief:"",style:"",ratio:"9:16",quality:"720P",target:30};
 let dirty={},formatEdits={},saving=null,saveTimer,toastTimer,frame,lastTick,stageKey="",polling=null,jobSignature="";
 let pendingRemoval=[], projectLoad=0, jobsVersion=0;
 let historyRows=null,historyScope="all",historyFlight=null,historyError="";
@@ -62,18 +63,23 @@ function fail(err){const msg=err.message||String(err);if($("#dialog").open&&$(".
 const taskChat=createChat(api,esc,fail,id=>{
   forgetJob(id);
   if(S.page==="chat"){S.page="jobs";render();refreshTasks().catch(fail);}
-});
+},header);
 const quick=createQuickFilm({api,esc,url,button,modal,close,fail,cfg:()=>S.cfg,openJob:async job=>{
   await listProjects();
   if(!S.projects.some(p=>p.id===job.project))throw Error("这次制作的项目已删除，可以用原素材重新制作。");
   S.page="jobs";if(await openProject(job.project))await openChat(job.id,"quick");
 }});
 const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,project:()=>S.p,shot,cfg:()=>S.cfg,
-  updateProject:p=>{S.p=p;stageKey="";render()},generate:async image=>{
+  updateProject:p=>{S.p=p;stageKey="";render()},generate:async (image,form)=>{
+    const pid=form.dataset.project;
+    const current=()=>S.p?.id===pid&&form.closest("dialog[open]");
+    if(!current())throw Error("项目已切换，请重新打开资产生成窗口。");
     S.cfg=await api("/api/settings");
+    if(!current())return;
     if(!S.cfg.hasKey||!S.cfg.qwen)throw Error(!S.cfg.hasKey?"请先在套餐设置中保存 Key。":"请先运行 setup.cmd 安装 Qwen Code。");
-    const job=await api(root()+"/jobs","POST",{kind:"image",image});
-    close();await openChat(job.id,"image");await poll();
+    const job=await api("/api/projects/"+pid+"/jobs","POST",{kind:"image",image});
+    if(!current())return;
+    close();await openChat(job.id,"image",image.name.trim());await poll();
   }});
 function setProject(p,sid=null){
   if($("#dialog[open] #recording-form"))close();
@@ -120,7 +126,7 @@ async function reconcileProjects(projects){
 }
 function projectSummary(p){
   const updated=new Date(p.updated).toLocaleString("zh-CN",{hour12:false});
-  const current=p.id===S.p?.id?" · 当前打开":"";
+  const current=S.page!=="new-brief"&&p.id===S.p?.id?" · 当前打开":"";
   return `${p.count} 个镜头 · ${p.duration} 秒 · ${p.ratio} · ${updated}${current}`;
 }
 function removalRow(p, selectable){
@@ -158,21 +164,27 @@ async function removeProjects(){
   toast(`已删除 ${projects.length} 个项目`);
 }
 function renderNav(){
-  $("#projects").innerHTML=S.projects.map(p=>`<div class="project-row"><button type="button" data-do="project" data-id="${p.id}" class="project-open ${S.p?.id===p.id?"selected":""}" title="${esc(p.name)} · ${p.count} 个镜头 · ${p.duration} 秒">${icon("folder")}<span>${esc(p.name)}</span></button>
+  const navPage={chat:"jobs","new-brief":"brief"}[S.page]||S.page;
+  $("#projects").innerHTML=S.projects.map(p=>`<div class="project-row"><button type="button" data-do="project" data-id="${p.id}" class="project-open ${S.page!=="new-brief"&&S.p?.id===p.id?"selected":""}" title="${esc(p.name)} · ${p.count} 个镜头 · ${p.duration} 秒">${icon("folder")}<span>${esc(p.name)}</span></button>
     <button type="button" class="project-remove" data-do="ask-remove-project" data-id="${p.id}" title="删除项目" aria-label="删除项目 ${esc(p.name)}，${p.count} 个镜头，${p.duration} 秒">${icon("trash")}</button></div>`).join("");
   $("#manage-projects").disabled=!S.projects.length;
-  document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("active",b.dataset.page===(S.page==="chat"?"jobs":S.page)));
+  document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("active",b.dataset.page===navPage));
   $("#key-dot").classList.toggle("on",!!S.cfg.hasKey);
   const count=S.jobs.filter(j=>["running","ready","paused"].includes(j.status)).length;
   $("#job-count").textContent=count||"";
 }
 function header(){
-  const workspaceTitle=S.page==="jobs"&&(historyScope==="all"||!S.p)?"任务与导出":{settings:"套餐设置",assets:"资产库",quick:"快速出片"}[S.page];
+  const imageChat=S.page==="chat"&&taskChat.target?.kind==="image";
+  let workspaceTitle={settings:"套餐设置",assets:"资产库",quick:"快速出片","new-brief":"新建创作简报"}[S.page];
+  if(S.page==="jobs"&&(historyScope==="all"||!S.p))workspaceTitle="任务与导出";
+  if(S.page==="chat"&&!taskChat.target)workspaceTitle="创作对话";
+  if(imageChat)workspaceTitle=taskChat.target.assetName||kinds.image;
   $("#project-name").textContent=workspaceTitle||S.p?.name||"本地项目";
-  $("#crumb-title").textContent={board:"分镜工作台",brief:"剧本与简报",jobs:"任务与导出",chat:"创作对话",assets:"资产库",settings:"套餐设置",quick:"快速出片"}[S.page];
-  $(".head-actions").hidden=!!workspaceTitle||!S.p;
+  $("#crumb-title").textContent=imageChat?kinds.image:{board:"分镜工作台",brief:"剧本与简报","new-brief":"剧本与简报",jobs:"任务与导出",chat:"创作对话",assets:"资产库",settings:"套餐设置",quick:"快速出片"}[S.page];
+  $(".head-actions").hidden=!!workspaceTitle;
+  $('.head-actions [data-do="export"]').hidden=!S.p;
   $("#project-meta").hidden=!!workspaceTitle||!S.p;
-  if(!S.p)return;
+  if(!S.p||workspaceTitle)return;
   const wide=S.p.ratio==="9:16"||S.p.ratio==="3:4"?"竖屏":S.p.ratio==="1:1"?"方形":"横屏";
   $("#project-meta").innerHTML=[[icon("ratio"),S.p.ratio+" "+wide],[icon("monitor"),S.p.quality],[icon("film"),S.p.shots.length+" 个镜头"],[icon("clock"),total()+" 秒"]].map(([i,v])=>"<span>"+i+esc(v)+"</span>").join("");
   const form=$("#board-format");
@@ -185,7 +197,8 @@ function header(){
 }
 function render(){
   renderNav();header();
-  const view=!S.p&&projectPages.includes(S.page)?"empty":S.page;
+  const page=S.page==="new-brief"?"brief":S.page;
+  const view=!S.p&&projectPages.includes(S.page)?"empty":page;
   for(const page of ["board","brief","jobs","chat","assets","settings","quick","empty"])$("#"+page+"-view").hidden=view!==page;
   if(view==="empty"){status("本地工作台");return;}
   if(S.page==="board"){timeline();inspector();stage();updateTransport();}
@@ -194,7 +207,7 @@ function render(){
   if(S.page==="chat")chatResult();
   if(S.page==="assets")library.render();
   if(S.page==="settings")settingsPage();
-  status();
+  status(S.page==="new-brief"?"简报尚未保存":undefined);
 }
 function timeline(){
   $("#shot-count").textContent=pad(S.p.shots.length);
@@ -304,8 +317,20 @@ function promptRefs(s){
   }
   return refs;
 }
+function referenceGallery(refs,label){
+  if(!refs.length)return "";
+  return `<div class="prompt-refs" aria-label="${esc(label)}">${refs.map((r,i)=>
+    `<figure title="${esc(r.name)}"><img src="${url(r.file)}" alt="${esc(r.name)}"><figcaption>图${i+1} · ${esc(r.name)}</figcaption></figure>`).join("")}</div>`;
+}
+function videoReferenceGallery(refs){
+  return refs.length?`<div class="field-title">随视频提交的分镜参考图 · ${refs.length} 张</div>`+referenceGallery(refs,"随视频提交的分镜参考图"):"";
+}
 function earlierShots(s){
   return S.p.shots.slice(0,S.p.shots.findIndex(item=>item.id===s.id));
+}
+function versionAt(index){
+  const s=S.p.shots[index],take=chosen(s);
+  return take?{shot:s.id,take:take.id,title:s.title,number:index+1,version:s.takes.indexOf(take)+1}:null;
 }
 function continuityPanel(history){
   if(!history.length)return "";
@@ -314,12 +339,17 @@ function continuityPanel(history){
     const source=take?`视频 V${s.takes.indexOf(take)+1}`:(s.prompt||s.visual||s.camera?"仅文字":"暂无资料");
     return `<li><span>${pad(i+1)} · ${esc(s.title)}</span><small>${source}</small></li>`;
   });
-  return `<details class="continuity-panel"><summary>前镜连续性参考 · ${history.length} 镜</summary><ol>${rows.join("")}</ol></details>`;
+  const next=versionAt(history.length+1);
+  if(next)rows.push(`<li><span>后镜 ${pad(next.number)} · ${esc(next.title)}</span><small>首帧 V${next.version}</small></li>`);
+  const label=next?"前后镜连续性参考":"前镜连续性参考 · "+history.length+" 镜";
+  return `<details class="continuity-panel"><summary>${label}</summary><ol>${rows.join("")}</ol></details>`;
 }
 function historyInfo(history){
   const videos=history.filter(s=>s.takes.length).length;
-  return videos?`将参考前 ${history.length} 镜的文字，以及其中 ${videos} 个视频版本的开头、中段和收尾画面。`:
+  const previous=videos?`将参考前 ${history.length} 镜的文字，以及其中 ${videos} 个视频版本的开头、中段和收尾画面。`:
     `前 ${history.length} 镜尚无视频，将参考已有的提示词和画面描述。`;
+  const next=versionAt(history.length+1);
+  return previous+(next?`本镜结束时还要衔接后镜「${esc(next.title)}」V${next.version} 的首帧。`:"");
 }
 function inspector(){
   const s=shot(),idx=S.p.shots.findIndex(s=>s.id===S.sid);
@@ -337,8 +367,7 @@ function inspector(){
       (s.reference?`<div class="reference-row"><img src="${url(s.reference)}" alt=""><span class="secondary">图 1 · 外观参考</span>${action("clear-ref","移除")}</div>`:'<div class="secondary">可单独上传镜头参考图。</div>')+library.shotPanel(s);
   }else if(S.tab==="prompt"){
     const refs=promptRefs(s),history=earlierShots(s);
-    const pictures=refs.length?`<div class="prompt-refs" aria-label="本次生成使用的参考图">${refs.map((r,i)=>
-      `<figure title="${esc(r.name)}"><img src="${url(r.file)}" alt="${esc(r.name)}"><figcaption>图${i+1} · ${esc(r.name)}</figcaption></figure>`).join("")}</div>`:"";
+    const pictures=referenceGallery(refs,"本次生成使用的参考图");
     fields=field("万相生成提示词",area("prompt",s.prompt,9,"主体、动作、运镜、声音和画面结束方式"))+
       pictures+continuityPanel(history)+button("generate-prompt","生成提示词","light wide","spark",`data-id="${esc(s.id)}"`)+
       `<p class="hint prompt-hint">${history.length?historyInfo(history):refs.length?`DeepSeek 将参考本镜的 ${refs.length} 张图。`:"首镜将依据已填写的镜头文字生成。"}结果可预览后采用。</p>`;
@@ -346,11 +375,16 @@ function inspector(){
     const versions=s.takes.map((v,i)=>{
       const select=v.id===s.selected?'<span class="tag">使用中</span>':`<button class="text-btn" data-do="take" data-id="${v.id}">使用</button>`;
       const voices=(v.voiceCast||[]).map(r=>esc(r.speaker)+" · "+esc(r.name)).join("，");
-      return `<div class="take-row ${v.id===s.selected?"selected":""}">${icon("film")}<span>版本 ${i+1} · ${esc(v.source)}${voices?`<small class="secondary">${voices}</small>`:""}</span>${select}${saveVideo(v.file,"text-btn")}</div>`;
+      const frames=Object.entries(v.frameMatch||{}).map(([side,src])=>(side==="previous"?"接自":"接至")+"「"+esc(src.title)+"」V"+esc(src.version)).join(" · ");
+      const refs=(v.referenceLabels||[]).map(esc).join("、");
+      return `<div class="take-row ${v.id===s.selected?"selected":""}">${icon("film")}<span>版本 ${i+1} · ${esc(v.source)}${voices?`<small class="secondary">${voices}</small>`:""}${frames?`<small class="secondary">${frames}</small>`:""}${refs?`<small class="secondary">参考图 · ${refs}</small>`:""}</span>${select}${saveVideo(v.file,"text-btn")}</div>`;
     }).join("");
     fields=button("upload-video","导入本地 MP4","light wide","plus")+'<div class="versions">'+(versions||'<div class="empty">此镜头还没有视频版本。</div>')+"</div>";
   }
-  $("#inspector").innerHTML=`<div class="inspector-body"><div class="tabs">${tabs}</div>${fields}<div class="title-row"><strong>镜头操作</strong><div class="shot-tools">${mini("move-left","镜头向前","left",idx===0?"disabled":"")}${mini("move-right","镜头向后","right",idx===S.p.shots.length-1?"disabled":"")}${mini("delete","删除镜头","trash",`data-id="${esc(s.id)}"`)}</div></div><div class="inspector-foot">${button("generate","生成此镜头","accent wide","spark",`data-id="${esc(s.id)}"`)}<span class="secondary" id="shot-specs">${shotSpecs(s)}</span></div></div>`;
+  const shotId=`data-id="${esc(s.id)}"`;
+  const match=idx>0?button("generate-matched",versionAt(idx+1)?"接前后镜首尾帧":"接上一镜尾帧","light","film",
+    shotId+(versionAt(idx-1)?"":' disabled title="请先为上一镜选用一个视频版本"')):"";
+  $("#inspector").innerHTML=`<div class="inspector-body"><div class="tabs">${tabs}</div>${fields}<div class="title-row"><strong>镜头操作</strong><div class="shot-tools">${mini("move-left","镜头向前","left",idx===0?"disabled":"")}${mini("move-right","镜头向后","right",idx===S.p.shots.length-1?"disabled":"")}${mini("delete","删除镜头","trash",shotId)}</div></div><div class="inspector-foot"><div class="shot-generate-actions">${button("generate","生成此镜头","accent","spark",shotId)}${match}</div><span class="secondary" id="shot-specs">${shotSpecs(s)}</span></div></div>`;
 }
 async function flush(){
   clearTimeout(saveTimer);
@@ -410,30 +444,32 @@ function formatFields(p){
     field("分辨率",`<select name="quality">${options(["480P","720P","1080P"],p.quality)}</select>`);
 }
 function projectForm(p){
-  return field("项目名称",`<input name="name" maxlength="100" required value="${esc(p.name)}">`)+
+  return field("项目名称",`<input name="name" maxlength="100" required autocomplete="off" placeholder="输入项目名称" value="${esc(p.name)}">`)+
     field("创作简报",`<textarea name="brief" rows="4" maxlength="12000" placeholder="拍什么、给谁看、希望观众记住什么">${esc(p.brief)}</textarea>`)+
     field("视觉风格",`<input name="style" maxlength="400" value="${esc(p.style)}" placeholder="如：写实、暖色、浅景深">`)+
     '<div class="field-grid">'+formatFields(p)+"</div>"+
     field("目标片长（秒）",`<input type="number" name="target" value="${p.target}" min="2" max="600" required>`);
 }
 function readForm(form){
+  const name=form.elements.namedItem("name");
+  name.value=name.value.trim();
   if(!form.reportValidity())throw Error("请检查项目名称和目标时长。");
   const d=Object.fromEntries(new FormData(form));
   if(form.briefAssetIds)d.briefAssetIds=[...form.briefAssetIds];
-  return {...d,name:d.name.trim(),brief:d.brief.trim(),style:d.style.trim(),target:Number(d.target)};
+  return {...d,brief:d.brief.trim(),style:d.style.trim(),target:Number(d.target)};
 }
 const sameIds=(a,b)=>a.length===b.length&&a.every((id,i)=>id===b[i]);
 function bindBrief(form,p){
-  form.dataset.project=p.id;form.dataset.revision=p.revision;
+  form.dataset.project=p.id||"";form.dataset.revision=p.revision??"";
   form.savedBrief=Object.fromEntries(["name","brief","style","target","ratio","quality"].map(k=>[k,p[k]]));
   form.savedBrief.briefAssetIds=[...(p.briefAssetIds||[])];
 }
-function briefPage(){
-  $("#brief-view").innerHTML=`<div class="brief-grid"><section class="panel"><div class="section-head"><h2>创作简报</h2></div><form id="brief-form">${projectForm(S.p)}<section class="brief-assets" aria-label="人物与场景资产图"></section></form><div class="form-actions">${button("save-brief","保存简报","light","check",'form="brief-form"')}${button("gen-board","生成剧本与分镜","accent","spark",'form="brief-form"')}</div></section><section class="panel"><div class="section-head"><h2>剧本</h2></div><p class="copy">${esc(S.p.script||"生成并采用一份分镜草案后，剧本会显示在这里。")}</p><hr class="divider"><p class="hint">DeepSeek V4.1 Flash · 百炼 Token Plan</p></section></div>`;
-  const form=$("#brief-form");bindBrief(form,S.p);library.setBriefAssets(form,form.savedBrief.briefAssetIds);
+function briefPage(p=S.p){
+  $("#brief-view").innerHTML=`<div class="brief-grid"><section class="panel"><div class="section-head"><h2>创作简报</h2></div><form id="brief-form">${projectForm(p)}<section class="brief-assets" aria-label="人物与场景资产图"></section></form><div class="form-actions">${button("save-brief","保存简报","light","check",'form="brief-form"')}${button("gen-board","生成剧本与分镜","accent","spark",'form="brief-form"')}</div></section><section class="panel"><div class="section-head"><h2>剧本</h2></div><p class="copy">${esc(p.script||"生成并采用一份分镜草案后，剧本会显示在这里。")}</p><hr class="divider"><p class="hint">DeepSeek V4.1 Flash · 百炼 Token Plan</p></section></div>`;
+  const form=$("#brief-form");bindBrief(form,p);library.setBriefAssets(form,form.savedBrief.briefAssetIds);
 }
-function currentBrief(draft){
-  return S.page==="brief"&&S.p?.id===draft.pid&&draft.form===$("#brief-form");
+function currentBrief({form,pid}){
+  return form===$("#brief-form")&&(pid?S.page==="brief"&&S.p?.id===pid:S.page==="new-brief");
 }
 async function reviewChangedBrief(draft,error){
   const latest=await api("/api/projects/"+draft.pid);
@@ -463,13 +499,32 @@ async function saveBrief(draft){
   }
   await listProjects();
 }
-async function briefAction(action,form){
-  if(!form||form!==$("#brief-form")||S.page!=="brief"||form.dataset.project!==S.p?.id)return;
+function readBriefDraft(form){
   const values=readForm(form),base=form.savedBrief;
   const edits=Object.fromEntries(Object.entries(values).filter(([k,v])=>k==="briefAssetIds"?!sameIds(v,base[k]):v!==base[k]));
-  const draft={form,pid:form.dataset.project,revision:Number(form.dataset.revision),base,values,edits};
+  return {form,pid:form.dataset.project,revision:Number(form.dataset.revision),base,values,edits};
+}
+async function saveNewBrief(draft){
+  const form=draft.form;
+  if(form.inert||!currentBrief(draft))return;
+  form.inert=true;
+  try{
+    const project=await api("/api/projects","POST",draft.values);
+    let saved;
+    if(currentBrief(draft)){
+      S.page="brief";S.jobs=[];jobSignature="";setProject(project);
+      saved=readBriefDraft($("#brief-form"));
+    }
+    await listProjects().catch(fail);
+    return saved;
+  }finally{form.inert=false;}
+}
+async function briefAction(action,form){
+  if(!form||form.inert||!currentBrief({form,pid:form.dataset.project}))return;
+  const draft=readBriefDraft(form),{values,base}=draft;
   await flush();if(!currentBrief(draft))return;
   if(action==="gen-board")return startCloud("board",null,draft);
+  if(!draft.pid){if(await saveNewBrief(draft))toast("简报已保存为新项目");return;}
   if(values.name===base.name)return saveBrief(draft);
   modal("保存到哪个项目？",`<p class="modal-copy">当前项目是「${esc(base.name)}」，填写的新片名是「${esc(values.name)}」。新建独立项目会使用这份简报，从空分镜开始。</p>`,
     button("close","取消")+button("rename-brief","重命名当前项目","light")+button("copy-brief","新建独立项目","accent","plus"));
@@ -622,7 +677,16 @@ async function pollProject(pid,version,quickId){
     if(current()){const projects=await api("/api/projects");if(current()){await reconcileProjects(projects);toast("项目列表已更新");}}
   }
 }
-async function go(page){await flush();pause();if(page!=="chat")taskChat.leave();S.page=page;render();if(page==="jobs")await refreshTasks();if(page==="assets")await library.refresh();if(page==="quick")await quick.refresh()}
+async function go(page){
+  await flush();pause();if(page!=="chat")taskChat.leave();
+  if(page==="brief"&&!S.p)page="new-brief";
+  if(page==="new-brief"&&S.page!==page)briefPage(blankBrief);
+  S.page=page;render();
+  if(page==="new-brief")$("#brief-form [name=name]").focus();
+  if(page==="jobs")await refreshTasks();
+  if(page==="assets")await library.refresh();
+  if(page==="quick")await quick.refresh();
+}
 function chatResult(){
   const j=S.jobs.find(j=>j.id===taskChat.id), el=$("#chat-result");
   el.hidden=!j;
@@ -644,11 +708,12 @@ function chatResult(){
   if(j.status==="done"&&jobResult(j).audioFile)actions=button("listen-audio","试听音频","light","play",`data-id="${j.id}"`);
   el.innerHTML=`<span>${esc(j.message)}</span>${actions}`;
 }
-async function openChat(id,kind){
-  const j=S.jobs.find(j=>j.id===id)||{id,kind,shot:["video","lipsync","prompt","speech"].includes(kind)?S.sid:null,status:"running"};
+async function openChat(id,kind,assetName=""){
+  const j=S.jobs.find(j=>j.id===id)||historyRows?.find(j=>j.id===id)||{id,kind,shot:["video","lipsync","prompt","speech"].includes(kind)?S.sid:null,status:"running"};
   const target=S.p.shots.find(s=>s.id===j.shot);
   await go("chat");
-  const opened=taskChat.open(j,kinds[j.kind]+(target?" · "+target.title:""));
+  const chatJob=j.kind==="image"?{...j,assetName:assetName||library.byId(id)?.name}:j;
+  const opened=taskChat.open(chatJob,kinds[j.kind]+(target?" · "+target.title:""));
   chatResult();
   await opened;
 }
@@ -813,16 +878,57 @@ async function generateMusic(form){
     throw err;
   }finally{delete form.dataset.generating;updateMusicStatus()}
 }
-async function startCloud(kind,sid=S.sid,boardBrief=null,retry=null){
-  const pid=S.p.id,page=S.page,single=["prompt","video"].includes(kind),video=kind==="video"||kind==="rough";
+function frameDialog(sid,index){
+  const previous=versionAt(index-1),next=versionAt(index+1);
+  if(!previous)throw Error("请先在紧邻的上一镜选用一个视频版本。");
+  const revision=S.p.revision;
+  const refs=promptRefs(shot());
+  const sources={previous,next}, choice={previous:null,next:null};
+  const frames=Object.entries(sources).filter(([,source])=>source);
+  const figures=frames.map(([side,source])=>{
+    choice[side]={shot:source.shot,take:source.take};
+    const role=side==="previous"?(refs.length?"前镜尾帧 → 起始动作参考":"前镜尾帧 → 本镜首帧"):
+      (refs.length?"后镜首帧 → 结束动作参考":"后镜首帧 → 本镜尾帧");
+    return `<figure><img data-frame-side="${side}" alt="${role}"><figcaption>${role}<small>镜头 ${pad(source.number)} · ${esc(source.title)} · V${source.version}</small></figcaption></figure>`;
+  }).join("");
+  const pendingNext=!next&&S.p.shots[index+1]?'<p class="hint">后镜尚未选用视频，本次承接前镜结尾。</p>':"";
+  const count=new Set(refs.map(r=>r.file)).size;
+  const grouped=count+frames.length-10;
+  const layout=grouped>0?`<p class="hint">万相每次最多参考 10 张图，最后 ${grouped+1} 张分镜参考图会横向并排，按从左到右的顺序注明名称。</p>`:"";
+  const mode=refs.length?"万相同时参考本镜全部选图和衔接画面。人物与场景按选图生成，切点构图可能略有变化。":
+    (next?"万相使用这两张图固定本镜首尾画面。":"万相使用前镜尾帧固定本镜起始画面。");
+  modal(next?"接前后镜首尾帧":"接上一镜尾帧",`<div class="match-frames">${figures}</div>${videoReferenceGallery(refs)}${layout}
+    <p class="hint" data-frame-status role="status">正在读取生成用图…</p>${pendingNext}<p class="modal-copy">${mode} 指定人物音色可选「生成此镜头」。</p>
+    <p class="hint">${esc(shotSpecs(shot()))} · 生成使用百炼套餐额度</p>`,
+    button("close","返回")+button("launch","生成衔接镜头","accent","spark",`disabled data-kind="video" data-project="${esc(S.p.id)}" data-id="${esc(sid)}" data-revision="${revision}"`));
+  const launch=$('#dialog [data-do="launch"]'),statusEl=$('#dialog [data-frame-status]');
+  launch.matchFrames=choice;
+  for(const [side,source] of frames){
+    const image=$(`#dialog [data-frame-side="${side}"]`);
+    const query=new URLSearchParams({shot:source.shot,take:source.take,revision});
+    image.src=`${root()}/shots/${encodeURIComponent(sid)}/cut-frame/${side}?${query}`;
+  }
+  const images=Array.from($('#dialog').querySelectorAll('.match-frames img, .prompt-refs img'));
+  const checkImages=()=>{
+    if(images.some(img=>img.complete&&!img.naturalWidth)){
+      statusEl.textContent="有图片无法读取，请检查本镜参考图和相邻视频版本后重新打开。";
+    }else if(images.every(img=>img.complete&&img.naturalWidth)){
+      launch.disabled=false;statusEl.hidden=true;
+    }
+  };
+  for(const img of images){img.onload=checkImages;img.onerror=checkImages;}
+  checkImages();
+}
+async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
+  const pid=boardBrief?boardBrief.pid:S.p.id,page=S.page,single=["prompt","video"].includes(kind),video=kind==="video"||kind==="rough";
   await flush();
-  const [config,profiles]=await Promise.all([api("/api/settings"),video?api("/api/voice-profiles"):[]]);
-  if(S.p?.id!==pid||S.page!==page)return;
+  const [config,profiles]=await Promise.all([api("/api/settings"),video&&!options.matchFrames?api("/api/voice-profiles"):[]]);
+  const current=boardBrief?currentBrief(boardBrief)&&!boardBrief.form.inert:S.p?.id===pid&&S.page===page;
+  if(!current)return;
   S.cfg=config;
-  if(boardBrief&&!currentBrief(boardBrief))return;
   if(boardBrief&&(!S.cfg.hasKey||!S.cfg.qwen))throw Error(!S.cfg.hasKey?"请先在套餐设置中保存 Key。":"请先运行 setup.cmd 安装 Qwen Code。");
   if(!S.cfg.hasKey||!S.cfg.qwen){await settings();toast(!S.cfg.hasKey?"请先配置你的套餐 Key。":"请先运行 setup.cmd 安装 Qwen Code。");return}
-  if(S.p?.id!==pid||(single&&S.sid!==sid))return;
+  if(single&&S.sid!==sid)return;
   if(single||video){
     const p=await api(root());
     if(S.p?.id!==pid||S.page!==page||(single&&S.sid!==sid))return;
@@ -831,13 +937,14 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,retry=null){
     if(single&&S.sid!==sid)throw Error("该镜头已移除，请重新选择。");
   }
   const history=single?earlierShots(shot()):[],title=kinds[kind],clip=single?shot().duration:total();
+  if(kind==="video"&&options.matchFrames)return frameDialog(sid,history.length);
   if(kind==="rough"&&(!clip||clip>30))throw Error("整片试拍支持 2–30 秒，请调整时长或逐镜生成。");
   let text="DeepSeek 将读取当前项目的创作资料，返回可编辑的草案。", submit="开始对话", choices="";
   if(boardBrief){
     const name=boardBrief.values.name,rename=name!==boardBrief.base.name;
-    text=rename||S.p.shots.length||S.p.script
-      ?`将按这份简报生成草案，采用时建立独立项目「${esc(rename?name:Array.from(name).slice(0,90).join("")+" · 新分镜")}」。`
-      :`将按这份简报生成草案，采用后写入「${esc(name)}」。`;
+    if(!boardBrief.pid)text=`本次简报和生成的分镜将保存到独立项目「${esc(name)}」。`;
+    else if(rename||S.p.shots.length||S.p.script)text=`将按这份简报生成草案，采用时建立独立项目「${esc(rename?name:Array.from(name).slice(0,90).join("")+" · 新分镜")}」。`;
+    else text=`将按这份简报生成草案，采用后写入「${esc(name)}」。`;
     const count=boardBrief.values.briefAssetIds.length;
     if(count)text+=` 本次会将全部 ${count} 张资产图随简报发给 DeepSeek，为每位人物和每个场景安排出场分镜。如有遗漏，会在本次对话补写一次。`;
   }else if(kind==="prompt"){
@@ -848,8 +955,8 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,retry=null){
     text=`${clip} 秒 · ${esc(S.p.ratio)} · ${esc(S.p.quality)}。采用 Wan 3.0，生成将消耗套餐 Credits。`;
     if(kind==="video"&&history.length)text+=` ${historyInfo(history)}如需更新提示词，DeepSeek 会先读取这些资料，再交给万相。`;
     const shots=single?[shot()]:S.p.shots;
-    choices=`<section class="wan-cast" id="wan-cast"></section><div id="wan-lines" hidden>${shots.map(s=>{
-      const line=retry?.edits?.[s.id]??s.line;
+    choices=(single?videoReferenceGallery(promptRefs(shot())):"")+`<section class="wan-cast" id="wan-cast"></section><div id="wan-lines" hidden>${shots.map(s=>{
+      const line=options.edits?.[s.id]??s.line;
       return field(single?"角色台词":esc(s.title)+" · 角色台词",`<textarea data-cast-line="${esc(s.id)}" rows="3" maxlength="12000">${esc(line)}</textarea>`);
     }).join("")}<p class="hint">多人对话请每行写「角色名：台词」。开始生成时会将修改保存到对应镜头。</p></div>`;
     submit="生成视频";
@@ -861,7 +968,7 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,retry=null){
   if(video){
     const shots=single?[shot()]:S.p.shots;
     launch.baseLines=Object.fromEntries(shots.map(s=>[s.id,s.line]));
-    launch.castOverrides=retry?.cast||[];
+    launch.castOverrides=options.cast||[];
     const ids=new Set(shots.flatMap(s=>s.assetIds||[]));
     const characters=[...ids].map(id=>S.p.shotAssets?.[id]).filter(a=>a?.category==="character");
     const lines=$("#wan-lines"),showLines=cast=>{lines.hidden=!cast.length};
@@ -1106,13 +1213,15 @@ async function perform(a,el){
       if(S.page!=="jobs"||!historyJob(j.id))break;
       const copy=record.script?`<details class="assembly-record"><summary>查看草案</summary><p class="copy">${esc(record.script)}</p></details>`:"";
       const dialogue=taskChat.historyMessages(record.messages,jobTitle(j))||`<p class="empty">${esc(record.notice||"这条任务没有保存对话文本。")}</p>`;
-      modal(jobTitle(j),`<p class="hint">${esc(j.projectName)} · ${esc(jobTime(j))} · 历史存档</p>${copy}<div class="archived-chat">${dialogue}</div>`,button("close","关闭","light"));break}
+      const title=j.kind==="image"?(record.assetName||kinds.image):jobTitle(j);
+      const context=j.kind==="image"?kinds.image:j.projectName;
+      modal(title,`<p class="hint">${esc(context)} · ${esc(jobTime(j))} · 历史存档</p>${copy}<div class="archived-chat">${dialogue}</div>`,button("close","关闭","light"));break}
     case "manage-projects":return manageProjects();
     case "ask-remove-project":return confirmRemoval([el.dataset.id]);
     case "ask-remove-selection":return confirmRemoval([...document.querySelectorAll("#project-picker input:checked")].map(input=>input.value));
     case "remove-projects":return removeProjects();
     case "nav":return go(el.dataset.page);
-    case "brief":return go("brief");
+    case "brief":return go("new-brief");
     case "retry-part":await api("/api/jobs/"+el.dataset.id+"/retry-part","POST",{part:Number(el.dataset.part)});await openChat(el.dataset.id,"quick");await poll();break;
     case "watch-film":watchFilm(el.dataset.id);break;
     case "listen-audio":{
@@ -1122,7 +1231,7 @@ async function perform(a,el){
       break}
     case "select":pause();S.sid=el.dataset.id;S.time=startOf(S.sid);render();break;
     case "tab":S.tab=el.dataset.tab;inspector();break;
-    case "new-project":modal("新建项目",'<form id="new-form">'+projectForm({name:"",brief:"",style:"",ratio:"9:16",quality:"720P",target:30})+"</form>",button("close","取消","light")+button("create","创建项目","accent","plus",'form="new-form"'));break;
+    case "new-project":modal("新建项目",'<form id="new-form">'+projectForm(blankBrief)+"</form>",button("close","取消","light")+button("create","创建项目","accent","plus",'form="new-form"'));break;
     case "create":if(el.form&&el.closest("dialog[open]"))return createProject(readForm(el.form),el);break;
     case "rename-brief":if(el.closest("dialog[open]")&&el.briefDraft)return saveBrief(el.briefDraft);break;
     case "copy-brief":if(el.closest("dialog[open]")&&el.briefDraft&&currentBrief(el.briefDraft))return createProject(el.briefDraft.values,el);break;
@@ -1187,14 +1296,21 @@ async function perform(a,el){
       }
       break}
     case "generate":return startCloud("video",el.dataset.id);
+    case "generate-matched":return startCloud("video",el.dataset.id,null,{matchFrames:true});
     case "generate-prompt":await startCloud("prompt",el.dataset.id);break;
     case "rough":await startCloud("rough");break;
     case "launch":{
-      const {kind,project,id,revision}=el.dataset;
-      const draft=el.briefDraft;
+      let draft=el.briefDraft;
       if(!el.closest("dialog[open]")||(draft&&!currentBrief(draft)))return;
+      if(draft&&!draft.pid){
+        draft=await saveNewBrief(draft);
+        if(!draft||!currentBrief(draft)||!el.closest("dialog[open]"))return;
+        el.briefDraft=draft;el.dataset.project=draft.pid;el.dataset.revision=draft.revision;
+      }
+      const {kind,project,id,revision}=el.dataset;
       if(S.p?.id!==project||(id&&id!==S.sid))throw Error("当前分镜已切换，请重新打开生成窗口。");
       const request={kind,shot:id||null,revision:Number(revision),boardBrief:draft?.values};
+      if(el.matchFrames)request.matchFrames=el.matchFrames;
       const cast=el.readCast?.();
       if(cast?.length){
         request.cast=cast;
@@ -1206,7 +1322,8 @@ async function perform(a,el){
       catch(err){
         if(err.status===409&&draft)return reviewChangedBrief(draft,err);
         if(err.status===409&&S.p?.id===project&&(!id||S.sid===id)&&el.closest("dialog[open]")){
-          if(el.readCast)await startCloud(kind,id,null,{cast:el.castOverrides,edits:request.voiceLines});
+          if(el.matchFrames){close();await startCloud(kind,id,null,{matchFrames:true});}
+          else if(el.readCast)await startCloud(kind,id,null,{cast:el.castOverrides,edits:request.voiceLines});
           else if(id)await startCloud(kind,id);
         }
         throw err;

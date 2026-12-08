@@ -1,4 +1,4 @@
-"""Freeze the visual and written history that precedes a shot in the edit."""
+"""Freeze shot history and adjacent cut frames for storyboard generation."""
 import hashlib
 import json
 import os
@@ -10,7 +10,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw, ImageOps
 
 from . import export
-from .store import Problem, active_take, quick_shot_id, uid
+from .store import Problem, active_take, quick_shot_id, shot_assets, uid
 
 
 CELL = (384, 288)
@@ -77,6 +77,98 @@ def signature(rows):
     # Frame layout belongs to the task snapshot, not to the underlying edit.
     ordered = [{k: v for k, v in row.items() if k not in ("sheet", "row")} for row in rows]
     return hashlib.sha256(json.dumps(ordered, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def reference_selection(project, shot):
+    return {"reference": shot.get("reference"),
+            "assets": [{key: asset[key] for key in ("id", "name", "category", "file")}
+                       for asset in shot_assets(project, shot)]}
+
+
+def shot_signature(history, project, shot, next_head):
+    if not next_head and not shot.get("assetIds") and not shot.get("reference"):
+        return signature(history)
+    intent = {k: shot.get(k) for k in ("title", "visual", "camera", "line", "duration", "reference", "assetIds")}
+    context = {"nextHead": next_head, "shot": intent, "ratio": project["ratio"],
+               "quality": project["quality"], "style": project["style"]}
+    if shot.get("assetIds"):
+        context["assets"] = reference_selection(project, shot)["assets"]
+    return signature([*history, context])
+
+
+def adjacent_versions(project, sid):
+    shots = project["shots"]
+    index = next((i for i, shot in enumerate(shots) if shot["id"] == sid), None)
+    if index is None:
+        raise Problem("该镜头已移除，请重新选择。", 404)
+    neighbors = {"previous": None, "next": None}
+    for side, pos in (("previous", index - 1), ("next", index + 1)):
+        if 0 <= pos < len(shots):
+            shot = shots[pos]
+            take = active_take(shot)
+            if take:
+                neighbors[side] = dict(shot=shot["id"], take=take["id"], number=pos + 1, title=shot["title"],
+                                       version=shot["takes"].index(take) + 1, duration=shot["duration"], file=take["file"])
+    return neighbors
+
+
+def check_frame_choice(neighbors, choice):
+    if not isinstance(choice, dict) or not isinstance(choice.get("previous"), dict):
+        raise Problem("请先在上一镜选用一个视频版本。")
+    expected = {side: {k: source[k] for k in ("shot", "take")} if source else None
+                for side, source in neighbors.items()}
+    if choice != expected or not neighbors["previous"]:
+        raise Problem("相邻镜头或选用版本已变更，请重新核对衔接画面。", 409)
+
+
+def matching_take_is_current(project, shot, spec):
+    if shot["selected"] != spec["targetTake"] or any(project[k] != spec[k] for k in ("ratio", "quality")):
+        return False
+    if any(shot[k] != spec["shot"][k] for k in ("visual", "camera", "line", "duration", "prompt")):
+        return False
+    current = adjacent_versions(project, shot["id"])
+    for side, source in spec["frameNeighbors"].items():
+        keys = ("shot", "take", "duration") if side == "previous" else ("shot", "take")
+        if any((source or {}).get(k) != (current[side] or {}).get(k) for k in keys):
+            return False
+    return True
+
+
+def cut_frame(store, source, side, ratio, quality):
+    """Render the frame shown at this end of a shot on the exporter's 24 fps timeline."""
+    clip = store.asset(source["file"])
+    duration = source["duration"]
+    try:
+        stat = clip.stat()
+    except OSError as exc:
+        raise Problem(f"找不到镜头 {source['number']:02d} 所选版本的视频，请选择可播放的版本。", 422) from exc
+    cache = store.root / "cache" / "continuity"
+    cache.mkdir(parents=True, exist_ok=True)
+    frame = duration * 24 - 1 if side == "previous" else 0
+    key = hashlib.sha256(f"cut-v1|{clip}|{stat.st_size}|{stat.st_mtime_ns}|{frame}|{ratio}|{quality}".encode()).hexdigest()
+    dest = cache / f"cut-{key}.jpg"
+    if dest.is_file():
+        return dest
+    exe = export.ffmpeg()
+    if not exe:
+        raise Problem("提取衔接画面需要 FFmpeg，请运行 setup.cmd 安装视频剪辑组件。", 422)
+    w, h = export.dimensions(ratio, quality)
+    filters = (f"setpts=PTS-STARTPTS,fps=24,tpad=stop_mode=clone:stop_duration={duration},"
+               f"select='eq(n,{frame})',scale={w}:{h}:force_original_aspect_ratio=decrease,"
+               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    temp = cache / (uid() + ".jpg")
+    try:
+        export.command([exe, "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                        "-i", str(clip), "-map", "0:V:0", "-an", "-vf", filters, "-frames:v", "1",
+                        "-threads", "1", "-q:v", "2", "-update", "1", str(temp)])
+        if not temp.is_file() or not temp.stat().st_size:
+            raise ValueError("no video frame")
+        os.replace(temp, dest)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Problem(f"无法提取镜头 {source['number']:02d} 的衔接画面，请检查所选视频版本。", 422) from exc
+    finally:
+        temp.unlink(missing_ok=True)
+    return dest
 
 
 def frame_strip(source, start, duration, cache):
@@ -163,4 +255,6 @@ def write_sheets(folder, history, source_for, cache, shared=False):
 GUIDANCE = """previousShots 按剪辑顺序列出此前各镜的提示词和版本。历史画面表按 sheet 编号和 row 行对应实际视频，
 每行从左到右为开头、中段、收尾。逐镜对照提示词与实际画面，以可见内容为准，重点承接最近一镜结尾的动作阶段、
 视线、运动方向、机位轴线、服化道、道具位置和光色。在本镜提示词写出具体的承接起点、动作和落点。
-剧本明确转场时交代变化，仅延续仍相关的细节。没有视频的前镜只作为文字参考；看不到已列出的画面表就停止生成。"""
+剧本明确转场时交代变化，仅延续仍相关的细节。没有视频的前镜只作为文字参考；看不到已列出的画面表就停止生成。
+按 frameNeighbors 清单读取所附的衔接画面。看到前镜尾帧时，以画中人物的动作阶段、道具位置和运动方向作为本镜起点。
+看到后镜首帧时，让本镜的动作自然落到该帧可见的姿态和构图。两张都有时，在这两个切点之间完成本镜动作。"""

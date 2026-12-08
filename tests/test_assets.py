@@ -83,7 +83,7 @@ class AssetTests(unittest.TestCase):
             self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 409)
             self.client.patch(path, headers=self.headers, json={"archived":True})
         shots = [{"title":t, "duration":2, "prompt":t, "images":images} for t,images in
-                 (("门厅",[1]),("主角进门",[2,1]),("片尾",[]))]
+                 (("门厅",[1]),("女主进门",[2,1]),("片尾",[]))]
         (folder/"result.json").write_text(json.dumps({"script":"女主走入大厅，朝镜头挥手。","shots":shots}), "utf8")
         self.agent.sync(self.store.job(jid))
         job = self.store.job(jid)
@@ -175,7 +175,8 @@ class AssetTests(unittest.TestCase):
         script="公司停车场的门缓缓打开。"+"".join(name+"举起红包。" for name in names[1:-1])+"最后，小李[图16]展开春联。"
         def finish(text, last):
             wan_tool.atomic_json(folder/"result.json",{"script":text,"shots":[
-                {"duration":3,"prompt":"前排举起红包","images":first},{"duration":3,"prompt":"后排展开春联","images":last}]})
+                {"duration":3,"prompt":"、".join(names[1:9])+"举起红包","images":first},
+                {"duration":3,"prompt":"、".join(names[9:])+"展开春联","images":last}]})
             self.agent.sync(self.store.job(jid))
             return self.store.job(jid)
         missing=finish(script,second[:-1])
@@ -222,7 +223,7 @@ class AssetTests(unittest.TestCase):
     def test_same_named_assets_and_older_board_snapshots(self):
         ids=[self.upload("小陈","character")["id"] for _ in range(2)]
         jid,folder=self.start("board",boardBrief={"briefAssetIds":ids,"target":3})
-        draft={"script":"小陈[图1]拉起同事的手。","shots":[{"duration":3,"prompt":"两人握手","images":[1,2]}]}
+        draft={"script":"小陈[图1]拉起同事的手。","shots":[{"duration":3,"prompt":"蓝衣小陈和灰衣小陈握手","images":[1,2]}]}
         def finish():
             wan_tool.atomic_json(folder/"result.json",draft)
             self.agent.sync(self.store.job(jid))
@@ -234,8 +235,10 @@ class AssetTests(unittest.TestCase):
         jid,folder=self.start("board",boardBrief={"briefAssetIds":ids,"target":3})
         manifest=json.loads((folder/"input.json").read_text("utf8"))
         manifest.pop("requireAllAssets")
+        manifest.pop("promptCharacters")
         wan_tool.atomic_json(folder/"input.json",manifest)
         draft["script"]="两人握手。"
+        draft["shots"][0]["prompt"]="两人握手。"
         self.assertEqual(finish()["status"],"ready")
 
     def test_board_sheet_numbers_across_partial_rows_and_large_briefs(self):
@@ -244,6 +247,86 @@ class AssetTests(unittest.TestCase):
                 pages=board_sheet_groups(count)
                 self.assertLessEqual(len(pages),10)
                 self.assertEqual([n for page in pages for n in page],list(range(1,count+1)))
+
+    def test_board_requires_each_bound_character_in_the_shots_actual_prompt(self):
+        office = self.upload("办公室")["id"]
+        dali = self.upload("大力","character")["id"]
+        other = self.upload("大力哥","character")["id"]
+        jid,folder = self.start("board",boardBrief={"briefAssetIds":[office,dali,other],"target":6})
+        draft = {"script":"大力摘下耳机，大力哥向办公室门口招手。","shots":[
+            {"duration":2,"images":[1,2,3],"visual":"大力和大力哥对视。","prompt":"一名年轻男子摘下耳机，大力哥招手。"},
+            {"duration":2,"images":[3],"prompt":"大力哥走向门口。"},
+            {"duration":2,"images":[1],"prompt":"阳光穿过玻璃门。"}]}
+        def finish():
+            wan_tool.atomic_json(folder/"result.json",draft)
+            self.client.get(self.project_url+"/jobs")
+            return self.store.job(jid)
+        job = finish()
+        self.assertEqual(job["status"],"paused")
+        self.assertIn("第 1 镜提示词正文缺少人物资产名「大力」",job["message"])
+        self.assertEqual(self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers).status_code,409)
+        draft["shots"][0]["prompt"] = "大力摘下耳机，大力哥向门口招手。"
+        self.assertEqual(finish()["status"],"ready")
+        adopted = self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers).json
+        self.assertEqual(adopted["shots"][0]["prompt"],draft["shots"][0]["prompt"])
+        self.assertEqual(adopted["shots"][0]["assetIds"],[office,dali,other])
+        self.assertEqual(adopted["shots"][-1]["prompt"],"阳光穿过玻璃门。")
+
+    def test_single_prompt_requests_missing_name_once_and_rejects_stale_cast(self):
+        dali = self.upload("大力","character")["id"]
+        sid = self.shots[0]["id"]
+        self.assign(sid,[dali])
+        jid,folder = self.start("prompt",shot=sid)
+        proc = Mock(stdin=StringIO())
+        session = Conversation(folder,proc,"",None,False,shot_prompt=True)
+        session.phase,session.can_send_images = "idle",True
+        session.send("/studio-task")
+        blocks = json.loads(proc.stdin.getvalue().splitlines()[0])["params"]["prompt"]
+        self.assertEqual(json.loads(blocks[1]["resource"]["text"])["shot"]["characterNames"],["大力"])
+        reply = {"result":{"stopReason":"end_turn"}}
+        def finish(text):
+            wan_tool.atomic_json(folder/"result.json",{"prompt":text})
+            self.agent.sync(self.store.job(jid))
+            return self.store.job(jid)
+        named = "大力穿黑色短袖，抬头望向玻璃门。"
+        anonymous = named.replace("大力","一名年轻男子")
+        self.assertEqual(finish(anonymous)["status"],"paused")
+        session._response("session/prompt",reply)
+        packets = proc.stdin.getvalue().splitlines()
+        self.assertEqual(len(packets),2)
+        self.assertIn("缺少人物资产名「大力」",json.loads(packets[-1])["params"]["prompt"][0]["text"])
+        self.assertEqual(finish(named)["status"],"ready")
+        session._response("session/prompt",reply)
+        self.addCleanup(session.idle_timer.cancel)
+        self.assertEqual(len(proc.stdin.getvalue().splitlines()),2)
+        self.assertEqual(finish(anonymous)["status"],"paused")
+        self.assertEqual(finish(named)["status"],"ready")
+        self.assign(sid,[])
+        response = self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers)
+        self.assertEqual(response.status_code,409)
+        self.assertIn("人物资产",response.json["error"])
+        self.assign(sid,[dali])
+        adopted = self.client.post(f"/api/jobs/{jid}/adopt",headers=self.headers).json
+        self.assertEqual(adopted["shots"][0]["prompt"],named)
+
+    def test_wan_checks_the_refined_prose_before_appending_named_reference_labels(self):
+        hero = self.upload("大力","character")
+        sid = self.shots[1]["id"]
+        self.assign(sid,[hero["id"]])
+        _,folder = self.start("video",shot=sid)
+        req = json.loads((folder/"input.json").read_text("utf8"))
+        self.assertTrue(req["requireContinuityPrompt"])
+        self.assertIn("大力",req["referenceText"])
+        def write(prompt):
+            wan_tool.atomic_json(folder/"continuity-prompt.json",{"contextId":req["contextId"],"prompt":prompt})
+        with patch.object(wan_tool,"remote",return_value={"output":{"task_id":"local"}}) as remote:
+            write("一名年轻男子摘下耳机。")
+            with self.assertRaisesRegex(ValueError,"提示词正文缺少人物资产名「大力」"):
+                wan_tool.submit_once(folder,"local-test",req)
+            remote.assert_not_called()
+            write("大力摘下耳机。")
+            self.assertEqual(wan_tool.submit_once(folder,"local-test",req),"local")
+            self.assertIn("大力摘下耳机",remote.call_args.args[2]["input"]["prompt"])
 
     def test_asset_archived_while_preparing_board_is_not_queued(self):
         aid = self.upload()["id"]

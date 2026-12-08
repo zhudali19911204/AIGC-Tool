@@ -56,7 +56,8 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
 
   function fields(mode, a = {}) {
     const type = a.category || (category==="scene"?"scene":"character");
-    const form = `<form id="asset-form" class="asset-form">
+    const owner = mode==="generate" ? ` data-project="${esc(project().id)}"` : "";
+    const form = `<form id="asset-form" class="asset-form"${owner}>
       ${field("类别",`<select name="category">${Object.entries(categories).map(([k,v])=>`<option value="${k}" ${k===type?"selected":""}>${v}</option>`).join("")}</select>`)}
       ${field("资产名称",`<input name="name" required maxlength="120" value="${esc(a.name||"")}" placeholder="如：女主阿晴、雨后街角">`)}
       <div data-character-voice ${type!=="character"?"hidden":""}>${field("人物默认音色",`<select name="voice">${voiceOptions(profiles,cfg().speechVoices,esc,a.voice)}</select>`)}</div>
@@ -139,10 +140,10 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   async function pick(el,form=null) {
     const p=project(), s=shot(), ids=form?form.briefAssetIds:s.assetIds;
     await refresh();
-    if(project()?.id!==p.id||!el.isConnected||el.closest("[hidden]")||(!form&&shot()?.id!==s.id))return;
+    if(!el.isConnected||el.closest("[hidden]")||(!form&&(project()?.id!==p.id||shot()?.id!==s.id)))return;
     const original=form?form.savedBrief.briefAssetIds:s.assetIds;
     const available=ids.filter(id=>{const a=byId(id);return a&&(!a.archived||original.includes(id));});
-    picker = {form,pid:p.id,sid:s?.id,revision:p.revision,ids:available,original,max:form?null:(s.reference?9:10)};
+    picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max:form?null:(s.reference?9:10)};
     const missing=available.length!==ids.length?'<p class="hint">部分素材已被移除或归档，请核对本次选择。</p>':"";
     const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(categories).map(([k,v])=>
       button("asset-picker-import","导入"+v+"图","subtle","plus",`data-category="${k}"`)).join("")}
@@ -204,7 +205,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
         if(mode==="generate"){
           const values=Object.fromEntries(data);
           values.useStyle=data.has("useStyle");
-          await generate(values);
+          await generate(values,form);
           break;
         }
         if(mode==="upload")await api("/api/assets","POST",data);
@@ -228,11 +229,11 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       }
       case "asset-picker-import": {const input=$("#picker-file");input.dataset.category=el.dataset.category;input.click();break;}
       case "asset-apply": {
-        if(picker.importing||project()?.id!==picker.pid||!el.closest("dialog[open]"))break;
+        if(picker.importing||!el.closest("dialog[open]"))break;
         if(picker.form){
           if(picker.form.isConnected&&!picker.form.closest("[hidden]"))setBriefAssets(picker.form,picker.ids);
           close();
-        }else{
+        }else if(project()?.id===picker.pid){
           await assign(picker.pid,picker.sid,picker.revision,picker.ids);
           if(el.closest("dialog[open]")){close();toast("分镜资产图已保存");}
         }
