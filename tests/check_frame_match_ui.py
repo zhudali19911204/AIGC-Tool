@@ -1,4 +1,4 @@
-"""Verify the cut-frame buttons and previews in WebView2 using only local video fixtures."""
+"""Verify shot continuation and optimization in WebView2 with local fixtures."""
 import json
 import sys
 import tempfile
@@ -69,6 +69,48 @@ def main():
             wait(f"{node}?.getClientRects().length && !{node}.disabled && !{node}.dataset.busy")
             js(node + ".click()")
 
+        def check_optimization():
+            def set_versions(p):
+                p["shots"][1].update(takes=[take,later], selected=later["id"], visual="原画面",
+                                     camera="原运镜", prompt="原提示词", line="请进。")
+            store.update(pid, set_versions)
+            click(f'#projects [data-do=project][data-id="{pid}"]')
+            wait(f"document.querySelector('.shot-card.selected')?.dataset.id==='{before['id']}'")
+            click(f'.shot-card[data-id="{middle["id"]}"]')
+            wait(f"document.querySelector('.shot-card.selected')?.dataset.id==='{middle['id']}'")
+            click('[data-do=optimize-shot]')
+            wait("document.querySelectorAll('dialog[open] [name=opt-take]').length===2")
+            assert js("document.querySelector('dialog [name=opt-take]:checked').value") == later["id"]
+            click('dialog [data-do=close]')
+            click('[data-do=tab][data-tab=prompt]')
+            click('[data-do=optimize-shot]')
+            wait("!!document.querySelector('dialog[open] [name=opt-notes]')")
+            assert js("document.querySelectorAll('dialog .prompt-refs img').length") == 3
+            click(f'dialog [name=opt-take][value="{take["id"]}"]')
+            js("document.querySelector('[name=opt-notes]').value='结合两个版本保留运镜'")
+            click('dialog [data-do=launch]')
+            wait("!document.querySelector('#chat-view').hidden")
+            job = next(j for j in store.jobs(pid) if j["kind"] == "optimize")
+            folder = store.root / "runs" / job["id"]
+            meta = json.loads((folder/"input.json").read_text("utf8"))
+            assert meta["optimization"]["takeIds"] == [take["id"],later["id"]]
+            assert meta["optimization"]["notes"] == "结合两个版本保留运镜"
+            assert meta["shot"]["prompt"] == "原提示词"
+            changes = {"visual":"大力向女主柳如烟推开停车场的门。", "camera":"从中景缓推至近景。",
+                       "prompt":"大力与女主柳如烟从公司停车场进入画面，镜头随门缓推。"}
+            wan_tool.atomic_json(folder/"result.json", {"contextId":meta["contextId"], "changes":changes})
+            click(f'#chat-result [data-do=review][data-id="{job["id"]}"]')
+            wait("document.querySelectorAll('dialog[open] .optimization-pair').length===3")
+            view = js("document.querySelector('.optimization-preview').textContent")
+            assert "原提示词" in view and changes["prompt"] in view and "V1、V2" in view
+            assert store.read(pid)["shots"][1]["visual"] == "原画面"
+            click('dialog [data-do=adopt]')
+            wait("!document.querySelector('dialog').open && !!document.querySelector('.shot-card.selected')")
+            assert js("document.querySelector('.shot-card.selected').dataset.id") == middle["id"]
+            result = store.read(pid)["shots"][1]
+            assert all(result[k] == v for k,v in changes.items())
+            assert result["selected"] == later["id"] and result["line"] == "请进。"
+
         def check():
             try:
                 wait("document.querySelectorAll('.shot-card').length === 3")
@@ -114,6 +156,7 @@ def main():
                 assert js(captions) == names
                 click('dialog [data-do=close]')
                 assert len(store.jobs(pid)) == 1
+                check_optimization()
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
@@ -128,7 +171,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: middle and one-sided previews, selected version, stale-version reconfirmation and local job submission")
+        print("PASS: continuation previews and multi-version shot optimization through preview and adoption")
 
 
 if __name__ == "__main__":

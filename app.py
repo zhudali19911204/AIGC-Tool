@@ -38,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, continuity, export, history, quickfilm, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, shot_optimization, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -392,7 +392,7 @@ def create_app(data_dir):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
-                           d.get("matchFrames"))
+                           d.get("matchFrames"), d.get("optimization"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -427,6 +427,11 @@ def create_app(data_dir):
         except (OSError, ValueError, KeyError, TypeError):
             messages, notice = [], "这条任务的对话文件暂时无法读取。"
         record = dict(messages=messages, notice=notice, script=draft.get("script") or draft.get("prompt"))
+        if job["kind"] == "optimize":
+            changes = draft.get("changes") or history.saved_result(folder).get("changes")
+            if isinstance(changes, dict):
+                record["script"] = "\n\n".join(f"{label}\n{changes[k]}" for k, label in shot_optimization.LABELS.items()
+                                              if isinstance(changes.get(k), str))
         if job["kind"] == "image":
             record["assetName"] = image_task_name(jid)
         return jsonify(record)
@@ -506,7 +511,8 @@ def create_app(data_dir):
 
     @app.post("/api/jobs/<jid>/adopt")
     def adopt(jid):
-        return jsonify(agent.adopt(jid))
+        data = body() if request.data else {}
+        return jsonify(agent.adopt(jid, data.get("sourceDigest")))
 
     @app.route("/api/jobs/<jid>/edit-plan", methods=["GET","PATCH"])
     def edit_plan(jid):

@@ -36,7 +36,7 @@ const options=(values,value)=>values.map(v=>`<option ${v===value?"selected":""}>
 const field=(label,content)=>`<label class="field"><span>${label}</span>${content}</label>`;
 const fieldText=(name,value,attrs="")=>`<input data-field="${name}" value="${esc(value)}" ${attrs}>`;
 const area=(name,value,rows=3,placeholder="")=>`<textarea data-field="${name}" rows="${rows}" maxlength="12000" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`;
-const kinds={board:"生成剧本与分镜",prompt:"生成提示词",video:"生成镜头",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
+const kinds={board:"生成剧本与分镜",prompt:"生成提示词",optimize:"优化镜头与提示词",video:"生成镜头",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
 const statuses={running:"进行中",paused:"待继续",ready:"待采用",done:"已完成",error:"需要处理",closed:"已关闭"};
 
 async function api(path,method="GET",data){
@@ -81,13 +81,13 @@ const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,pro
     if(!current())return;
     close();await openChat(job.id,"image",image.name.trim());await poll();
   }});
-function setProject(p,sid=null){
+function setProject(p,sid=null,tab="shot"){
   if($("#dialog[open] #recording-form"))close();
   projectLoad++;
   if(S.p?.id!==p?.id)jobsVersion++;
   taskChat.leave();
   pause();clearTimeout(saveTimer);S.p=p;S.sid=p?.shots.find(s=>s.id===sid)?.id||p?.shots[0]?.id||null;
-  S.time=S.sid?startOf(S.sid):0;dirty={};formatEdits={};stageKey="";S.tab="shot";
+  S.time=S.sid?startOf(S.sid):0;dirty={};formatEdits={};stageKey="";S.tab=tab;
   if(p)localStorage.setItem("studio-project",p.id);else localStorage.removeItem("studio-project");
   render();
 }
@@ -356,6 +356,7 @@ function inspector(){
   $("#inspector-no").textContent=s?"SHOT "+pad(idx+1):"";
   if(!s){$("#inspector").innerHTML=`<div class="empty">${icon("board")}请选择或添加镜头。</div>`;return}
   const tabs=[["shot","镜头"],["prompt","提示词"],["takes","版本 "+s.takes.length]].map(([key,n])=>`<button class="${S.tab===key?"active":""}" data-do="tab" data-tab="${key}">${n}</button>`).join("");
+  const optimize=button("optimize-shot",kinds.optimize,"light wide","sliders",`data-id="${esc(s.id)}"`);
   let fields="";
   if(S.tab==="shot"){
     fields=field("镜头名称",fieldText("title",s.title,'maxlength="120"'))+
@@ -364,12 +365,12 @@ function inspector(){
       field("画面描述",area("visual",s.visual,3,"描述主体和动作"))+field("角色台词 / 旁白（同时用作字幕）",area("line",s.line,2,"填写希望 AI 朗读的话"))+
       shotSpeechPanel(s,{esc,url,button})+
       '<div class="field-title"><span>参考图</span>'+action("ref","选择图片","plus")+"</div>"+
-      (s.reference?`<div class="reference-row"><img src="${url(s.reference)}" alt=""><span class="secondary">图 1 · 外观参考</span>${action("clear-ref","移除")}</div>`:'<div class="secondary">可单独上传镜头参考图。</div>')+library.shotPanel(s);
+      (s.reference?`<div class="reference-row"><img src="${url(s.reference)}" alt=""><span class="secondary">图 1 · 外观参考</span>${action("clear-ref","移除")}</div>`:'<div class="secondary">可单独上传镜头参考图。</div>')+library.shotPanel(s)+optimize;
   }else if(S.tab==="prompt"){
     const refs=promptRefs(s),history=earlierShots(s);
     const pictures=referenceGallery(refs,"本次生成使用的参考图");
     fields=field("万相生成提示词",area("prompt",s.prompt,9,"主体、动作、运镜、声音和画面结束方式"))+
-      pictures+continuityPanel(history)+button("generate-prompt","生成提示词","light wide","spark",`data-id="${esc(s.id)}"`)+
+      pictures+continuityPanel(history)+'<div class="shot-generate-actions">'+button("generate-prompt","生成提示词","light wide","spark",`data-id="${esc(s.id)}"`)+optimize+"</div>"+
       `<p class="hint prompt-hint">${history.length?historyInfo(history):refs.length?`DeepSeek 将参考本镜的 ${refs.length} 张图。`:"首镜将依据已填写的镜头文字生成。"}结果可预览后采用。</p>`;
   }else{
     const versions=s.takes.map((v,i)=>{
@@ -601,7 +602,7 @@ function jobsPage(){
     if(!["export","music"].includes(j.kind))buttons+=button(readOnly?"archive-record":"conversation",readOnly?"查看记录":"打开对话","light","",`data-id="${j.id}"`);
     if(!j.archived){
       if(j.kind==="autocut"&&j.status==="done")buttons+=button("cut-review","预览剪辑方案","accent","film",`data-id="${j.id}"`);
-      if(j.status==="ready")buttons+=button("review","预览草案","accent","script",`data-id="${j.id}"`);
+      if(j.status==="ready")buttons+=button("review",j.kind==="optimize"?"预览优化草案":"预览草案","accent","script",`data-id="${j.id}"`);
       if(["paused","error"].includes(j.status)&&j.kind!=="export")buttons+=resumeAction(j);
       if(j.kind!=="export"&&["paused","error","ready"].includes(j.status))buttons+=button("close-job","关闭","subtle","",`data-id="${j.id}"`);
     }
@@ -697,7 +698,7 @@ function chatResult(){
     const image=library.byId(j.id);
     actions=`<button class="chat-asset" data-do="asset-detail" data-id="${j.id}"><img src="${url(image.file)}" alt=""><span>查看${esc(image.name)}</span></button>`;
   }
-  if(j.status==="ready")actions=button("review","预览草案","accent","script",`data-id="${j.id}"`);
+  if(j.status==="ready")actions=button("review",j.kind==="optimize"?"预览优化草案":"预览草案","accent","script",`data-id="${j.id}"`);
   if(j.status==="done"&&["video","lipsync","rough"].includes(j.kind)){
     const take=(j.kind==="rough"?S.p.roughs:target?.takes)?.find(v=>v.id===j.id);
     if(take)actions=saveVideo(take.file);
@@ -919,8 +920,32 @@ function frameDialog(sid,index){
   for(const img of images){img.onload=checkImages;img.onerror=checkImages;}
   checkImages();
 }
+const optimizationLabels={visual:"画面描述",camera:"景别与运镜",prompt:"万相生成提示词"};
+function optimizationDialog(s,saved={}){
+  const ids=new Set(saved.takeIds??(s.selected?[s.selected]:[]));
+  const versions=s.takes.map((v,i)=>`<label class="optimization-take"><input type="checkbox" name="opt-take" value="${esc(v.id)}" ${ids.has(v.id)?"checked":""}>V${i+1}${v.id===s.selected?" · 使用中":""}</label>`).join("");
+  const scopes=[["both","画面、运镜和提示词"],["shot","仅画面与运镜"],["prompt","仅提示词"]];
+  const scope=`<select name="opt-scope">${scopes.map(([key,text])=>`<option value="${key}" ${key===(saved.scope||"both")?"selected":""}>${text}</option>`).join("")}</select>`;
+  const refs=promptRefs(s);
+  modal(kinds.optimize,`<p class="modal-copy">DeepSeek 会根据「${esc(s.title)}」的原文和参考画面拟一份修改稿，供你对照后采用。</p>
+    ${field("优化范围",scope)}
+    ${field("优化要求（可选）",`<textarea name="opt-notes" rows="3" maxlength="4000" placeholder="例如，保留使用中版本的构图，让人物转身的动作更清楚。">${esc(saved.notes||"")}</textarea>`)}
+    ${versions?`<fieldset class="optimization-versions"><legend>参考本镜视频版本（可多选）</legend><div>${versions}</div><p class="hint">每个版本取开头、中段、结尾三帧。有原提示词时也会一并参考。</p></fieldset>`:""}
+    ${refs.length?`<div class="field-title">本镜参考图 · ${refs.length} 张</div>${referenceGallery(refs,"优化使用的本镜参考图")}`:""}`,
+    button("close","取消")+button("launch","生成优化草案","accent","spark",`data-kind="optimize" data-project="${esc(S.p.id)}" data-id="${esc(s.id)}" data-revision="${S.p.revision}"`));
+}
+function previewOptimization(job,draft){
+  const fields=Object.keys(optimizationLabels).filter(k=>Object.hasOwn(draft.changes,k));
+  const changes=fields.map(k=>`<section class="optimization-change"><h3>${optimizationLabels[k]}</h3><div class="optimization-pair">
+    <div><small>原文</small><p>${esc(draft.before[k]||"（空）")}</p></div><div><small>优化后</small><p>${esc(draft.changes[k])}</p></div></div></section>`).join("");
+  const versions=draft.versions.map(n=>"V"+n).join("、");
+  const s=S.p.shots.find(item=>item.id===job.shot);
+  const target=`data-id="${esc(job.id)}" data-project="${esc(job.project)}" data-shot="${esc(job.shot)}" data-digest="${esc(draft.sourceDigest)}" data-tab="${draft.optimization.scope==="prompt"?"prompt":"shot"}"`;
+  modal("预览优化草案",`<div class="optimization-preview"><p class="secondary">${esc(s?.title||"")}${versions?" · 参考本镜 "+esc(versions):""}</p>${changes}</div>`,
+    button("close","返回")+button("adopt","采用优化","accent","check",target));
+}
 async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
-  const pid=boardBrief?boardBrief.pid:S.p.id,page=S.page,single=["prompt","video"].includes(kind),video=kind==="video"||kind==="rough";
+  const pid=boardBrief?boardBrief.pid:S.p.id,page=S.page,single=["prompt","optimize","video"].includes(kind),video=kind==="video"||kind==="rough";
   await flush();
   const [config,profiles]=await Promise.all([api("/api/settings"),video&&!options.matchFrames?api("/api/voice-profiles"):[]]);
   const current=boardBrief?currentBrief(boardBrief)&&!boardBrief.form.inert:S.p?.id===pid&&S.page===page;
@@ -937,6 +962,7 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
     if(single&&S.sid!==sid)throw Error("该镜头已移除，请重新选择。");
   }
   const history=single?earlierShots(shot()):[],title=kinds[kind],clip=single?shot().duration:total();
+  if(kind==="optimize")return optimizationDialog(shot(),options.optimization);
   if(kind==="video"&&options.matchFrames)return frameDialog(sid,history.length);
   if(kind==="rough"&&(!clip||clip>30))throw Error("整片试拍支持 2–30 秒，请调整时长或逐镜生成。");
   let text="DeepSeek 将读取当前项目的创作资料，返回可编辑的草案。", submit="开始对话", choices="";
@@ -1298,6 +1324,7 @@ async function perform(a,el){
     case "generate":return startCloud("video",el.dataset.id);
     case "generate-matched":return startCloud("video",el.dataset.id,null,{matchFrames:true});
     case "generate-prompt":await startCloud("prompt",el.dataset.id);break;
+    case "optimize-shot":return startCloud("optimize",el.dataset.id);
     case "rough":await startCloud("rough");break;
     case "launch":{
       let draft=el.briefDraft;
@@ -1310,6 +1337,11 @@ async function perform(a,el){
       const {kind,project,id,revision}=el.dataset;
       if(S.p?.id!==project||(id&&id!==S.sid))throw Error("当前分镜已切换，请重新打开生成窗口。");
       const request={kind,shot:id||null,revision:Number(revision),boardBrief:draft?.values};
+      if(kind==="optimize"){
+        const dialog=el.closest("dialog");
+        request.optimization={scope:dialog.querySelector("[name=opt-scope]").value,notes:dialog.querySelector("[name=opt-notes]").value,
+          takeIds:Array.from(dialog.querySelectorAll("[name=opt-take]:checked"),node=>node.value)};
+      }
       if(el.matchFrames)request.matchFrames=el.matchFrames;
       const cast=el.readCast?.();
       if(cast?.length){
@@ -1322,7 +1354,8 @@ async function perform(a,el){
       catch(err){
         if(err.status===409&&draft)return reviewChangedBrief(draft,err);
         if(err.status===409&&S.p?.id===project&&(!id||S.sid===id)&&el.closest("dialog[open]")){
-          if(el.matchFrames){close();await startCloud(kind,id,null,{matchFrames:true});}
+          if(kind==="optimize")await startCloud(kind,id,null,{optimization:request.optimization});
+          else if(el.matchFrames){close();await startCloud(kind,id,null,{matchFrames:true});}
           else if(el.readCast)await startCloud(kind,id,null,{cast:el.castOverrides,edits:request.voiceLines});
           else if(id)await startCloud(kind,id);
         }
@@ -1346,6 +1379,7 @@ async function perform(a,el){
       await refreshTasks();break}
     case "close-job":await api("/api/jobs/"+el.dataset.id+"/close","POST",{});await refreshTasks();break;
     case "review":{await poll();const j=S.jobs.find(j=>j.id===el.dataset.id);if(j?.status!=="ready"||!j.result){await refreshTasks();break;}const d=JSON.parse(j.result);
+      if(j.kind==="optimize")return previewOptimization(j,d);
       let preview=d.prompt||d.script;
       if(d.shots)preview+="\n\n"+d.shots.map((s,i)=>{
         const refs=(s.assetIds||[]).map(id=>d.assetLabels?.[id]).filter(Boolean);
@@ -1356,8 +1390,8 @@ async function perform(a,el){
       modal("预览草案",`${library.appearances(d)}<div class="read-box">${esc(preview)}</div>${destination?`<p class="hint">${esc(destination)}</p>`:""}`,button("close","返回","light")+button("adopt","采用草案","accent","check",`data-id="${j.id}" data-project="${esc(S.p.id)}"`));break}
     case "adopt":{
       if(S.p?.id!==el.dataset.project||!el.closest("dialog[open]"))break;
-      const active=projectLoad,p=await api("/api/jobs/"+el.dataset.id+"/adopt","POST",{});
-      if(active===projectLoad&&el.closest("dialog[open]")){close();S.page="board";S.jobs=[];jobSignature="";setProject(p);}
+      const active=projectLoad,p=await api("/api/jobs/"+el.dataset.id+"/adopt","POST",{sourceDigest:el.dataset.digest});
+      if(active===projectLoad&&el.closest("dialog[open]")){close();S.page="board";S.jobs=[];jobSignature="";setProject(p,el.dataset.shot,el.dataset.tab);}
       await listProjects();await poll();break}
     case "view-rough":{const v=S.p.roughs.find(v=>v.id===el.dataset.id);modal("整片试拍",`<video style="width:100%" src="${url(v.file)}" controls></video><a class="button light" href="${url(v.file)}" download="试拍.mp4">保存 MP4</a>`);break}
     case "export":await openExport();break;

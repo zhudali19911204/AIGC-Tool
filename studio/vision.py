@@ -116,9 +116,10 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if len(names) != len(labels) or (not board and len(names) > INLINE_IMAGES) or bool(names) != data["has_reference"]:
         raise Problem("任务的参考图清单不完整，请从当前镜头重新生成。", 409)
     history = data.get("previousShots", [])
-    videos = [row for row in history if row.get("file")]
+    versions = data.get("versionReferences", [])
+    videos = [row for row in [*history, *versions] if row.get("file")]
     if any(not row.get("sheet") or not row.get("row") for row in videos):
-        raise Problem("前镜视频的画面表不完整，请重新生成本镜提示词。", 409)
+        raise Problem("镜头视频的画面表不完整，请重新准备本镜任务。", 409)
     neighbors = data.get("frameNeighbors", {})
     if (names or videos or neighbors) and not can_send_images:
         raise Problem("当前 Qwen Code 未提供图片输入能力，请更新 Qwen Code 后继续本任务。", 422)
@@ -126,6 +127,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         fields = ("assets", "target")
     elif data.get("kind") in ("quick", "quick-part"):
         fields = ("assets", "segments", "target")
+    elif data.get("kind") == "optimize":
+        fields = ("shot", "optimization", "script")
     else:
         fields = ("shot",)
     context = {k: data[k] for k in ("name", "brief", "style", "ratio", "quality", "referenceLabels", *fields)}
@@ -154,8 +157,12 @@ def prompt_attachments(folder, can_send_images, manifest=None):
             context["voiceLines"] = data["voiceLines"]
     if "previousShots" in data:
         context["previousShots"] = [{k:v for k,v in row.items() if k != "file"} for row in history]
+    if "versionReferences" in data:
+        context["versionReferences"] = [{k:v for k,v in row.items() if k != "file"} for row in versions]
     if videos:
         context["historyLayout"] = "本镜参考图依 referenceLabels 排列。历史画面表依 sheet 编号，row 从上到下，每行从左到右为开头、中段和收尾。"
+        if versions:
+            context["historyLayout"] += " 前镜与本镜各版本按各自的 sheet、row 定位。带有「本镜历史版本」的行供对照本镜原有画面。"
     if neighbors:
         context["frameNeighbors"] = {side: {k: src[k] for k in ("number", "version", "title")}
                                      for side, src in neighbors.items() if src}
@@ -181,7 +188,7 @@ def prompt_attachments(folder, can_send_images, manifest=None):
             if data.get("kind") != "quick-part" or not re.fullmatch(r"sheet-[a-f0-9]{64}\.jpg", shared):
                 raise Problem("前镜画面表文件名无效，请重新准备本镜任务。", 409)
             path = folder / "frame-cache" / shared
-        parts.append(image_block(path, f"前镜视频画面表 {n}"))
+        parts.append(image_block(path, f"镜头版本画面表 {n}"))
     for side, label in (("previous", "前镜尾帧"), ("next", "后镜首帧")):
         if neighbors.get(side):
             parts.append(image_block(folder / f"{side}-frame.jpg", label))
@@ -208,9 +215,10 @@ def visual_turns(text, parts):
     turns = []
     editing = context.get("kind") == "autocut"
     label = "剪辑素材画面表" if editing else "历史画面表"
+    sources = context["sources"] if editing else [*context.get("previousShots", []), *context.get("versionReferences", [])]
     for start in range(0, len(sheets), INLINE_IMAGES):
         batch = sheets[start:start+INLINE_IMAGES]
-        rows = [r for r in context["sources" if editing else "previousShots"] if start < r.get("sheet", 0) <= start+len(batch)]
+        rows = [r for r in sources if start < r.get("sheet", 0) <= start+len(batch)]
         layout = "每格标有素材时间和 24fps 帧号。" if editing else "每行从左到右为开头、中段和收尾。"
         instruction = (f"先观察并记住{label} {start+1} 至 {start+len(batch)}，{layout}"
                        "本轮只确认收到资料并结束回复，等待工作台发送本镜的创作指令。\n" + json.dumps(rows, ensure_ascii=False))

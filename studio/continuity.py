@@ -42,25 +42,31 @@ def saved_quick_prompts(store, project):
 
 
 def previous_shots(store, project, sid):
-    history = []
-    quick_prompts = None
+    sources = []
     for number, shot in enumerate(project["shots"], 1):
         if shot["id"] == sid:
             break
         takes = shot["takes"]
-        take = active_take(shot) or (takes[-1] if takes else None)
+        sources.append((number, shot, active_take(shot) or (takes[-1] if takes else None)))
+    return version_rows(store, project, sources)
+
+
+def version_rows(store, project, sources):
+    history = []
+    quick_prompts = None
+    for number, shot, take in sources:
         row = dict(id=shot["id"], number=number, title=shot["title"], duration=shot["duration"],
                    prompt=shot["prompt"], promptSource="镜头文字", visual=shot["visual"], camera=shot["camera"], line=shot["line"])
         if take:
             original = take.get("prompt")
             if not original and take.get("source") == "万相" and re.fullmatch(r"[a-f0-9]{32}", take["id"]):
-                manifest = store.root / "runs" / take["id"] / "input.json"
-                original = archived_input(manifest).get("prompt")
+                folder = store.root / "runs" / take["id"]
+                original = archived_input(folder / "submitted-prompt.json").get("prompt") or archived_input(folder / "input.json").get("prompt")
             if not original and take.get("source") == "万相 · 快速出片":
                 if quick_prompts is None:
                     quick_prompts = saved_quick_prompts(store, project)
                 original = quick_prompts.get(take["id"])
-            row.update(takeId=take["id"], version=takes.index(take)+1, file=take["file"])
+            row.update(takeId=take["id"], version=shot["takes"].index(take)+1, file=take["file"])
             if isinstance(original, str) and original.strip():
                 row.update(prompt=original, promptSource="该视频版本的生成提示词")
             elif take.get("importPrompt"):
@@ -228,7 +234,8 @@ def write_sheets(folder, history, source_for, cache, shared=False):
             try:
                 strips.append(frame_strip(source_for(row["file"]), row.get("start", 0), row["duration"], cache))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                raise Problem(f"无法读取前镜 {row['number']:02d}「{row['title']}」版本 {row['version']} 的视频画面，请更换版本或重新导入 MP4。", 422) from exc
+                role = "本镜" if row.get("role") == "本镜历史版本" else "前镜"
+                raise Problem(f"无法读取{role} {row['number']:02d}「{row['title']}」版本 {row['version']} 的视频画面，请更换版本或重新导入 MP4。", 422) from exc
             row.update(sheet=number, row=i+1)
         dest = folder / f"history-{number}.jpg"
         if shared:
