@@ -94,6 +94,79 @@ def validate(project, mode):
         raise Problem("未找到 FFmpeg，请运行 setup.cmd 安装导出组件。")
 
 
+def check_audio_file(path):
+    exe = ffmpeg()
+    if exe:
+        probe = command([exe, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", str(path),
+                         "-map", "0:a:0", "-frames:a", "1", "-f", "framecrc", "-"], check=False)
+        if probe.returncode or not any(line.startswith("0,") for line in probe.stdout.splitlines()):
+            raise Problem("无法读取音频，请选择含有音轨的 WAV、MP3 或 M4A 文件。")
+
+
+def current_dubbing(shot):
+    dubbing = shot.get("dubbing")
+    if dubbing and dubbing.get("text") == shot["line"] and dubbing.get("file"):
+        return dubbing
+    return None
+
+
+def shot_voice(shot):
+    take = active_take(shot)
+    dub = current_dubbing(shot)
+    if take and take.get("voiceCast") and dub and dub["file"] == take.get("baseDubbing"):
+        return None  # The newer native take supersedes this earlier standalone reading.
+    if take and take.get("lipSync") and not (dub and dub.get("useForExport")):
+        return take
+    return dub
+
+
+def audio_levels(project, options, path_for):
+    if "audioMix" in options:
+        levels = options["audioMix"]
+        if not isinstance(levels, dict) or set(levels) != {"original", "music", "narration"}:
+            raise Problem("请分别设置原声、配乐和旁白的音量。")
+        if any(type(n) is not int or not 0 <= n <= 100 for n in levels.values()):
+            raise Problem("音量须为 0 到 100 之间的整数。")
+    else:
+        # Older clients mixed narration at full volume and reduced original sound to 40%.
+        voice = options.get("narration") and project.get("narration")
+        levels = {"original": 40 if voice else 100, "music": 0, "narration": 100 if voice else 0}
+    for track, label in (("music", "配乐"), ("narration", "旁白")):
+        if track == "narration" and project.get("narrationSource") == "shots" and "audioMix" in options:
+            voices = [voice for shot in project["shots"] if (voice := shot_voice(shot))]
+            if levels[track] and (not voices or any(not path_for(d["file"]).is_file() for d in voices)):
+                raise Problem("找不到当前台词对应的分镜配音，请生成配音或将旁白音量调到 0%。")
+            continue
+        key = project.get(track)
+        if levels[track] and (not key or not path_for(key).is_file()):
+            raise Problem(f"找不到{label}文件，请重新导入或将该轨音量调到 0%。")
+    return levels
+
+
+def soundtrack_args(project, levels, path_for):
+    if levels == {"original": 100, "music": 0, "narration": 0}:
+        return ["-c", "copy"]
+    args = []
+    labels = ["[original]"]
+    filters = [f"[0:a:0]volume={levels['original'] / 100}[original]"]
+    for track in ("music", "narration"):
+        if not levels[track]:
+            continue
+        if track == "music":
+            args += ["-stream_loop", "-1"]
+        args += ["-protocol_whitelist", "file,pipe", "-i", str(path_for(project[track]))]
+        filters.append(f"[{len(labels)}:a:0]aresample=48000,volume={levels[track] / 100}[{track}]")
+        labels.append(f"[{track}]")
+    if len(labels) > 1:
+        filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[mixed]")
+        source = "[mixed]"
+    else:
+        source = labels[0]
+    filters.append(source + "alimiter=limit=0.98:level=0:latency=1[out]")
+    return args + ["-filter_complex", ";".join(filters), "-map", "0:v:0", "-map", "[out]",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+
+
 def select_versions(project, versions, path_for):
     """Apply the requested cut to this export's private project snapshot."""
     if not isinstance(versions, dict) or set(versions) != {shot["id"] for shot in project["shots"]}:
@@ -131,13 +204,17 @@ def pin_preview_assets(store, project):
     return scratch
 
 
-def compose(project, dest, path_for, report, captions, narration, scratch=None):
+def compose(project, dest, path_for, report, captions, narration=None, scratch=None, *, levels=None):
+    if levels is None:
+        project = {**project, "narration": narration, "narrationSource": "file"}
+        levels = audio_levels(project, {"narration": bool(narration)}, path_for)
     dest.mkdir(parents=True, exist_ok=True)
     exe = ffmpeg()
     size = dimensions(project["ratio"], project["quality"])
     w, h = size
     total = sum(s["duration"] for s in project["shots"])
     base = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    shot_voices = project.get("narrationSource") == "shots"
     with (scratch or tempfile.TemporaryDirectory(dir=dest)) as workdir:
         tmp = Path(workdir)
         parts = []
@@ -168,8 +245,36 @@ def compose(project, dest, path_for, report, captions, narration, scratch=None):
                 overlay_text(tmp / "line.png", size, shot["line"])
                 args += ["-i", str(tmp / "line.png")]
                 vf += f"[bg];[bg][{1 if audio else 2}:v]overlay=0:0"
-            args += ["-filter_complex_threads", "1", "-filter_complex", vf+"[v]", "-map", "[v]",
-                     "-map", "0:a:0" if audio else "1:a:0", "-af", "apad", "-t", str(shot["duration"]),
+            graph = vf + "[v]"
+            original = "0:a:0" if audio else "1:a:0"
+            audio_output = ["-map", original, "-af", "apad"]
+            if shot_voices:
+                voice = shot_voice(shot) if audio else current_dubbing(shot)
+                base_level = levels["original"]
+                if audio and take and take.get("lipSync"):
+                    base_level = levels["narration"] if voice is take else 0
+                elif audio and take and take.get("voiceCast") and voice and levels["narration"]:
+                    base_level = 0  # A newer standalone dub replaces the native dialogue and ambience together.
+                graph += f";[{original}]aresample=48000,apad,volume={base_level / 100}[base]"
+                audio_output = ["-map", "[base]"]
+                dubbing = voice if levels["narration"] and voice is not take else None
+                if dubbing:
+                    voice_index = args.count("-i")
+                    args += ["-protocol_whitelist", "file,pipe", "-i", str(path_for(dubbing["file"]))]
+                    # Preserve the last words when a shot is shortened. Short lines leave natural silence.
+                    speed = max(1.0, dubbing["duration"] / shot["duration"])
+                    tempo = []
+                    while speed > 2:
+                        tempo.append("atempo=2")
+                        speed /= 2
+                    if speed > 1:
+                        tempo.append(f"atempo={speed:.6f}")
+                    effects = ",".join(["aresample=48000", *tempo, f"volume={levels['narration'] / 100}"])
+                    graph += (f";[{voice_index}:a:0]{effects}[voice];[base][voice]"
+                              "amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=0:latency=1[dubbed]")
+                    audio_output = ["-map", "[dubbed]"]
+            args += ["-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[v]",
+                     *audio_output, "-t", str(shot["duration"]),
                      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast",
                      "-crf", "20", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k"]
             name = f"shot{i:04}.mp4"
@@ -178,19 +283,15 @@ def compose(project, dest, path_for, report, captions, narration, scratch=None):
         report("正在拼接成片")
         (tmp / "list.txt").write_text("\n".join(parts), encoding="ascii")
         args = base + ["-f", "concat", "-safe", "1", "-i", "list.txt"]
-        if narration:
-            args += ["-i", str(path_for(narration)), "-filter_complex",
-                     "[0:a]volume=0.4[a];[a][1:a]amix=inputs=2:duration=first:normalize=0[m]",
-                     "-map", "0:v:0", "-map", "[m]", "-c:v", "copy", "-c:a", "aac"]
-        else:
-            args += ["-c", "copy"]
+        final_levels = {**levels, "original": 100, "narration": 0} if shot_voices else levels
+        args += soundtrack_args(project, final_levels, path_for)
         command(args + ["-t", str(total), "-movflags", "+faststart", "finish.mp4"], cwd=tmp)
         report("正在保存成片和字幕")
         (tmp / "finish.mp4").replace(dest / "film.mp4")
     (dest / "subtitles.srt").write_text(srt(project["shots"]), encoding="utf-8-sig")
 
 
-def render(store, project, jid, mode, captions, narration, scratch=None, versions=None):
+def render(store, project, jid, mode, captions, narration=None, scratch=None, versions=None, *, levels=None):
     result = json.dumps({"versions": versions}, ensure_ascii=False) if versions is not None else None
 
     def report(message):
@@ -198,7 +299,7 @@ def render(store, project, jid, mode, captions, narration, scratch=None, version
             raise InterruptedError("导出任务已删除。")
 
     try:
-        compose(project, store.root / "exports" / jid, store.asset, report, captions, narration, scratch)
+        compose(project, store.root / "exports" / jid, store.asset, report, captions, narration, scratch, levels=levels)
         store.set_job(jid, "done", "分镜预演已导出" if mode == "preview" else "成片已导出", result)
     except Exception as exc:
         error = (getattr(exc, "stderr", "") or str(exc)).strip()[-500:]

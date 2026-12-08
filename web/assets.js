@@ -1,9 +1,11 @@
+import {voiceOptions} from "./casting.js";
+
 const categories = {character:"人物", scene:"场景"};
 const sizes = {"1024*1536":"竖幅 · 1024 × 1536", "1536*1024":"横幅 · 1536 × 1024", "1024*1024":"方形 · 1024 × 1024"};
 const $ = selector => document.querySelector(selector);
 
-export function createLibrary({api, esc, url, button, field, modal, close, toast, fail, project, shot, updateProject, generate}) {
-  let images = [], category = "", picker = null;
+export function createLibrary({api, esc, url, button, field, modal, close, toast, fail, project, shot, cfg, updateProject, generate}) {
+  let images = [], profiles = [], category = "", picker = null;
   let requestNumber = 0;
   const byId = id => images.find(a => a.id === id);
   const label = a => categories[a.category];
@@ -11,29 +13,53 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
 
   async function refresh() {
     const number = ++requestNumber;
-    const next = await api("/api/assets");
+    const [next,voices] = await Promise.all([api("/api/assets"),api("/api/voice-profiles")]);
     if (number !== requestNumber) return;
-    const changed = JSON.stringify(next) !== JSON.stringify(images);
-    images = next;
+    const changed = JSON.stringify(next) !== JSON.stringify(images) || JSON.stringify(voices)!==JSON.stringify(profiles);
+    images = next;profiles=voices;
     if (changed && !$("#assets-view").hidden) render();
+  }
+
+  function voiceCards(query){
+    const state={ready:"可用",pending:"准备中",failed:"样本未通过",retry:"可重新提交"};
+    return profiles.map(p=>{
+      const people=images.filter(a=>a.voice==="profile:"+p.id&&a.category==="character").map(a=>a.name);
+      if(!(p.name+" "+people.join(" ")).toLowerCase().includes(query))return "";
+      return `<article class="voice-card"><strong>${esc(p.name)}</strong><span class="hint">音色 · ${esc(state[p.status]||p.status)}${people.length?" · "+esc(people.join("、")):""}</span>
+        ${p.hasSample?`<audio controls preload="none" aria-label="试听${esc(p.name)}" src="/api/voice-profiles/${esc(p.id)}/sample"></audio>`:""}
+        ${p.status==="pending"?button("asset-refresh-voice","刷新状态","subtle","",`data-id="${esc(p.id)}"`):""}</article>`;
+    }).join("");
   }
 
   function render() {
     const query = $("#library-search").value.trim().toLowerCase();
     const archived = $("#library-scope").value === "archived";
     document.querySelectorAll(".library-types button").forEach(b => b.classList.toggle("active", b.dataset.category === category));
+    const isVoice=category==="voice";
+    $("#library-scope").hidden=isVoice;
+    for(const action of ["asset-upload","asset-generate"])$('#assets-view [data-do="'+action+'"]').hidden=isVoice;
+    $('#assets-view [data-do="library-new-voice"]').hidden=!!category&&!isVoice;
+    if(isVoice){
+      $("#asset-grid").innerHTML=voiceCards(query)||`<p class="empty">${query?"未找到匹配的音色。":"还没有音色资产。点「添加音色」，录制或导入人物的声音样本。"}</p>`;
+      return;
+    }
     const visible = images.filter(a => !!a.archived === archived && (!category || category === a.category) &&
       (a.name + " " + a.prompt).toLowerCase().includes(query));
     $("#asset-grid").innerHTML = visible.map((a,i) => `<button class="asset-card" data-do="asset-detail" data-id="${a.id}">
-      ${imageTag(a,i>=12)}<span class="asset-caption"><small>${label(a)}</small><strong>${esc(a.name)}</strong></span></button>`).join("") ||
+      ${imageTag(a,i>=12)}<span class="asset-caption"><small>${label(a)}${a.voice?" · "+esc(voiceLabel(a.voice)):""}</small><strong>${esc(a.name)}</strong></span></button>`).join("") + (!category&&!archived?voiceCards(query):"") ||
       `<p class="empty">${query ? "未找到匹配的资产图。" : archived ? "这里还没有已归档的资产图。" : "还没有这类资产图，可以生成或导入一张。"}</p>`;
   }
 
+  function voiceLabel(key){
+    return profiles.find(p=>"profile:"+p.id===key)?.name||cfg().speechVoices?.[key]||"万相自动";
+  }
+
   function fields(mode, a = {}) {
-    const type = a.category || category || "character";
+    const type = a.category || (category==="scene"?"scene":"character");
     const form = `<form id="asset-form" class="asset-form">
       ${field("类别",`<select name="category">${Object.entries(categories).map(([k,v])=>`<option value="${k}" ${k===type?"selected":""}>${v}</option>`).join("")}</select>`)}
       ${field("资产名称",`<input name="name" required maxlength="120" value="${esc(a.name||"")}" placeholder="如：女主阿晴、雨后街角">`)}
+      <div data-character-voice ${type!=="character"?"hidden":""}>${field("人物默认音色",`<select name="voice">${voiceOptions(profiles,cfg().speechVoices,esc,a.voice)}</select>`)}</div>
       ${mode==="upload"?field("图片文件",'<input name="file" required type="file" accept="image/jpeg,image/png,image/webp">'):""}
       ${field(mode==="generate"?"画面描述":"资产描述",`<textarea name="prompt" rows="4" maxlength="8000" ${mode==="generate"?"required":""} placeholder="描述人物外貌、服装，或场景布局、光线和风格">${esc(a.prompt||"")}</textarea>`)}
       ${mode==="generate"?field("图片尺寸",`<select name="size">${Object.entries(sizes).map(([k,v])=>`<option value="${k}" ${k===(type==="scene"?"1536*1024":"1024*1536")?"selected":""}>${v}</option>`).join("")}</select>`):""}
@@ -49,7 +75,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if (!a) throw Error("这张资产图已被删除。");
     const key = `data-id="${a.id}"`;
     const download = `<a class="button light" href="${url(a.file)}?download=1" download>保存图片</a>`;
-    modal(a.name,`<div class="asset-preview">${imageTag(a)}</div><p class="hint">${label(a)} · ${esc(a.source)}${a.archived?" · 已归档":""}</p>${a.prompt?`<p class="asset-description">${esc(a.prompt)}</p>`:""}`,
+    modal(a.name,`<div class="asset-preview">${imageTag(a)}</div><p class="hint">${label(a)} · ${esc(a.source)}${a.archived?" · 已归档":""}${a.category==="character"?" · 默认音色："+esc(voiceLabel(a.voice)):""}</p>${a.prompt?`<p class="asset-description">${esc(a.prompt)}</p>`:""}`,
       download + button("asset-edit","编辑","light","pencil",key) +
       button("asset-archive",a.archived?"恢复到资产库":"归档","light","",key) + button("asset-ask-delete","删除","light danger","",key));
   }
@@ -144,6 +170,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     const id=el.dataset.id;
     switch(action) {
       case "asset-filter": category=el.dataset.category;render();break;
+      case "asset-refresh-voice": await api("/api/voice-profiles/"+id+"/refresh","POST",{});await refresh();break;
       case "asset-upload": fields("upload");break;
       case "asset-generate": if(!project())throw Error("请先新建项目，以便保存生图任务。");fields("generate");break;
       case "asset-edit": fields("edit",byId(id));break;
@@ -208,8 +235,10 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       if(el.checked)picker.ids.push(el.value);
       $("#picker-count").textContent=`已选 ${picker.ids.length} / ${picker.max} 张`;
     }
-    if(el.matches("#asset-form [name=category]") && $("#asset-form [name=size]"))
-      $("#asset-form [name=size]").value=el.value==="scene"?"1536*1024":"1024*1536";
+    if(el.matches("#asset-form [name=category]")){
+      $("#asset-form [data-character-voice]").hidden=el.value!=="character";
+      if($("#asset-form [name=size]"))$("#asset-form [name=size]").value=el.value==="scene"?"1536*1024":"1024*1536";
+    }
     if(el.matches("#asset-form [type=file]") && el.files[0] && !$("#asset-form [name=name]").value.trim())
       $("#asset-form [name=name]").value=el.files[0].name.replace(/\.[^.]+$/,"").slice(0,120);
   });

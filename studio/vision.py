@@ -84,6 +84,10 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["currentStep"] = f"根据附图续写第 {n} 段各镜提示词，写 part-{n:02}/directions.json，再执行第 {n} 段的命令。"
     if "kind" in data:
         context["kind"] = data["kind"]
+    if data.get("voiceCast"):
+        context["voiceCast"] = [{k: r[k] for k in ("assetId", "speaker", "image") if k in r} for r in data["voiceCast"]]
+        if data.get("voiceLines"):
+            context["voiceLines"] = data["voiceLines"]
     if "previousShots" in data:
         context["previousShots"] = [{k:v for k,v in row.items() if k != "file"} for row in history]
     if videos:

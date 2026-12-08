@@ -28,7 +28,7 @@ def entry_for(job, project, root):
     entry = {k: job[k] for k in ("id", "project", "kind", "shot", "created", "status", "message", "result")}
     shot = next((s for s in project["shots"] if s["id"] == job["shot"]), {})
     entry.update(projectName=project["name"], shotTitle=shot.get("title"), archived=False)
-    if job["status"] == "done" and job["kind"] in ("video", "rough"):
+    if job["status"] == "done" and job["kind"] in ("video", "lipsync", "rough"):
         takes = project.get("roughs", []) if job["kind"] == "rough" else shot.get("takes", [])
         take = next((v for v in takes if v["id"] == job["id"]), None)
         key = "media/" + job["id"] + ".mp4"

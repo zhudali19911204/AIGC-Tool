@@ -40,7 +40,7 @@
             <div class="stage-wrap" id="stage-wrap"><div id="stage" class="stage"><div id="preview-frame"></div></div></div>
             <div class="transport"><button class="icon play" data-do="play" title="播放或暂停" aria-label="播放或暂停"><i data-icon="play"></i></button><span id="time" class="time"></span><input type="range" id="scrub" min="0" max="1" step="0.01" value="0" aria-label="预览进度"><button class="icon" data-do="mute" title="声音" aria-label="声音"><i data-icon="volume"></i></button><button class="icon" data-do="full" title="全屏预览" aria-label="全屏预览"><i data-icon="full"></i></button></div>
           </section>
-          <section class="panel timeline"><header class="panel-head"><h2><i data-icon="film"></i>分镜序列 <small id="shot-count"></small></h2><div class="timeline-actions"><button class="text-btn" data-do="add"><i data-icon="plus"></i>添加镜头</button><button type="button" class="button accent" data-do="assemble"><i data-icon="clap"></i>合成成片</button></div></header><div id="strip" class="strip"></div></section>
+          <section class="panel timeline"><header class="panel-head"><h2><i data-icon="film"></i>分镜序列 <small id="shot-count"></small></h2><div class="timeline-actions"><button class="text-btn" data-do="add"><i data-icon="plus"></i>添加镜头</button><button type="button" class="button light" data-do="score"><i data-icon="volume"></i>生成配乐</button><button type="button" class="button accent" data-do="assemble"><i data-icon="clap"></i>合成成片</button></div></header><div id="strip" class="strip"></div></section>
         </div>
         <section class="panel inspector"><header class="panel-head"><h2><i data-icon="sliders"></i>镜头详情</h2><span class="mono" id="inspector-no"></span></header><div id="inspector"></div></section>
       </div>
@@ -63,6 +63,7 @@
               <label class="field"><span>画幅</span><select name="ratio"><option>9:16</option><option>16:9</option><option>1:1</option><option>3:4</option><option>4:3</option><option>21:9</option></select></label>
               <label class="field"><span>分辨率</span><select name="quality"><option>480P</option><option selected>720P</option><option>1080P</option></select></label>
             </div>
+            <div id="quick-cast" class="wan-cast"></div>
             <label class="check"><input name="captions" type="checkbox" checked>将台词字幕嵌入成片</label>
           </form>
           <div class="quick-submit">
@@ -80,7 +81,8 @@
         <button type="button" data-do="asset-filter" data-category="">全部</button>
         <button type="button" data-do="asset-filter" data-category="character">人物</button>
         <button type="button" data-do="asset-filter" data-category="scene">场景</button>
-      </div><div class="form-actions"><button class="button light" data-do="asset-upload"><i data-icon="plus"></i>导入图片</button><button class="button accent" data-do="asset-generate"><i data-icon="spark"></i>生成资产图</button></div></div>
+        <button type="button" data-do="asset-filter" data-category="voice">音色</button>
+      </div><div class="form-actions"><button class="button light" data-do="asset-upload"><i data-icon="plus"></i>导入图片</button><button class="button accent" data-do="asset-generate"><i data-icon="spark"></i>生成资产图</button><button type="button" class="button accent" data-do="library-new-voice" hidden><i data-icon="plus"></i>添加音色</button></div></div>
       <div class="library-search"><input id="library-search" type="search" aria-label="搜索资产" placeholder="搜索名称或描述"><select id="library-scope" aria-label="资产状态"><option value="active">资产库</option><option value="archived">已归档</option></select></div>
       <div id="asset-grid" class="asset-grid"></div>
     </section>

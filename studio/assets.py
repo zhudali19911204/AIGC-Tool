@@ -2,6 +2,7 @@
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .store import Problem, now, pick, selected_assets, string
+from .voice_profiles import voice_name
 
 
 CATEGORIES = {"character": "人物", "scene": "场景"}
@@ -32,9 +33,17 @@ def save_reference(stream, dest):
 
 
 def add_asset(con, aid, fields, file, source):
-    con.execute("""INSERT INTO image_assets(id,name,category,prompt,file,source,created)
-                   VALUES(?,?,?,?,?,?,?)""",
-                (aid, fields["name"], fields["category"], fields["prompt"], file, source, now()))
+    voice = character_voice(con, fields["category"], fields.get("voice", ""))
+    con.execute("""INSERT INTO image_assets(id,name,category,prompt,file,source,created,voice)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (aid, fields["name"], fields["category"], fields["prompt"], file, source, now(), voice))
+
+
+def character_voice(con, category, value):
+    if category != "character" or value == "":
+        return ""
+    voice_name(con, value)
+    return value
 
 
 def assign_assets(store, shot, ids):

@@ -142,5 +142,35 @@ dialog:has(#assembly-picker:not([hidden])){width:min(650px,calc(100vw - 32px))}
 .assembly-track .text-btn[aria-expanded=true]{color:var(--ink)}
 .assembly-missing{font-size:12px;color:var(--muted)}
 .assembly-player{display:block;width:100%;max-height:24vh;margin-bottom:10px;background:#101112;border-radius:5px}
+.soundtrack{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
+.soundtrack h3{margin:0 0 4px;font-size:15px}
+.soundtrack-row{border-bottom:1px solid var(--line);padding:10px 0}
+.soundtrack-row:last-child{border-bottom:0}
+.soundtrack-title,.volume-row{display:flex;align-items:center;gap:12px}
+.soundtrack-title{justify-content:space-between;font-size:13px;font-weight:600}
+.soundtrack-title .button{min-height:28px;padding:3px 9px;font-size:12px}
+.track-file,.track-listen{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.volume-row{margin-top:6px}
+.volume-row input{flex:1;min-width:0;accent-color:var(--accent)}
+.volume-row output{min-width:4ch;text-align:right;font-size:12px;font-variant-numeric:tabular-nums}
+.track-listen{margin-top:4px}.track-listen summary{cursor:pointer;width:fit-content}
+.track-listen audio{display:block;width:100%;height:34px;margin-top:8px}
+.track-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.score-prompt,.soundtrack-row>.field{margin:8px 0}
+.score-prompt summary{color:var(--muted);font-size:12px;cursor:pointer;width:fit-content}
+.score-prompt .field{margin:8px 0}
+.shot-dubbing{margin:0 0 16px}
+.shot-dubbing .title-row{gap:8px;flex-wrap:wrap}
+.shot-dubbing audio,.generated-player{display:block;width:100%;height:36px;margin-top:8px}
+.recording-controls,#speech-form .title-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.recording-form audio{display:block;width:100%;height:36px;margin:8px 0}
+.recording-form [hidden]{display:none}
+.wan-cast{margin:14px 0}.wan-cast .title-row{justify-content:space-between;gap:12px}
+.cast-rows{display:grid;gap:7px;margin:9px 0}.cast-row{display:grid;grid-template-columns:minmax(80px,1fr) minmax(110px,1.45fr) auto;align-items:center;gap:8px}
+.cast-row input,.cast-row select{min-width:0;width:100%}.cast-row>span{overflow-wrap:anywhere}
+.cast-audition{grid-column:2/-1}.cast-audition:empty{display:none}.cast-audition summary{font-size:12px;color:var(--muted);cursor:pointer}
+.cast-audition audio{width:100%;height:34px;margin-top:5px}
+.voice-card{padding:14px;display:grid;align-content:start;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+.voice-card audio{width:100%;height:34px}.voice-card .hint{margin:0}.voice-card strong{overflow-wrap:anywhere}
 .assembly-record{margin-top:12px}.assembly-record summary{cursor:pointer}.assembly-record ol{padding-left:24px;line-height:1.75}
 @media(max-width:460px){.assembly-track{grid-template-columns:2ch 1fr auto;gap:5px 8px}.assembly-shot{grid-column:2/4}.assembly-track select,.assembly-missing{grid-column:2}}

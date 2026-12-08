@@ -1,5 +1,6 @@
 """Wan Slash Command helper, run inside the user's interactive Qwen Code session."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -10,7 +11,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import closing
-from http.client import IncompleteRead
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection, IncompleteRead
 from pathlib import Path
 
 
@@ -41,12 +43,14 @@ def ensure_job_exists(folder):
             raise InterruptedError("任务已删除。")
 
 
-def remote(url, key, body=None, *, asynchronous=True, timeout=90):
+def remote(url, key, body=None, *, asynchronous=True, timeout=90, provider="百炼"):
     headers = {"Authorization": "Bearer " + key}
     if body is not None:
         headers["Content-Type"] = "application/json"
         if asynchronous:
             headers["X-DashScope-Async"] = "enable"
+            if any(item.get("url", "").startswith("oss://") for item in body.get("input", {}).get("media", [])):
+                headers["X-DashScope-OssResourceResolve"] = "enable"
     req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as res:
@@ -54,20 +58,77 @@ def remote(url, key, body=None, *, asynchronous=True, timeout=90):
     except urllib.error.HTTPError as exc:
         try:
             error = json.loads(exc.read(32000))
-            detail = str(error.get("message") or error.get("code") or "")
+            detail = ""
+            if isinstance(error, dict):
+                nested = error.get("base_resp")
+                provider_message = nested.get("status_msg") if isinstance(nested, dict) else None
+                detail = str(error.get("message") or provider_message or error.get("code") or "")
         except (ValueError, UnicodeError):
             detail = ""
-        raise ApiError(exc.code, f"百炼 HTTP {exc.code} {detail[:500]}".replace(key, "[redacted]")) from exc
+        raise ApiError(exc.code, f"{provider} HTTP {exc.code} {redact_urls(detail)[:500]}".replace(key, "[redacted]")) from exc
 
 
-def payload(folder, request):
+def redact_urls(message):
+    return re.sub(r"""(?:https?|oss)://[^\s"'<>]+""", "[素材地址]", message)
+
+
+def voice_prompt(request):
+    cast = request.get("voiceCast") or []
+    voices = list(dict.fromkeys(r["voice"] for r in cast))
+    if len(voices) > 5:
+        raise ValueError("一次万相生成最多使用 5 种参考音色。")
+    if not voices:
+        return "", []
+    lines = ["人物对白，样音仅提供音色。保留画面环境声，按分镜台词生成新语音。"]
+    for role in cast:
+        image = f"（图{role['image']}中的人物）" if role.get("image") else ""
+        lines.append(f"「{role['speaker']}」{image}说话时，音色参考音频{voices.index(role['voice']) + 1}。")
+    if len(cast) == 1:
+        lines.append(f"未标明说话人的台词由「{cast[0]['speaker']}」说出。")
+    if request.get("voiceLines"):
+        lines.append("依照以下台词和说话顺序演绎：\n" + request["voiceLines"])
+    return "\n" + "\n".join(lines), voices
+
+
+def voice_links(folder, voices):
+    job = folder.parent if re.fullmatch(r"part-\d+", folder.name) else folder
+    access = json.loads((job / "voice-service.json").read_text("utf-8"))
+    rejected = folder / "voice-rejected.json"
+    body = {"voices": voices, "rejected": json.loads(rejected.read_text("utf-8")) if rejected.is_file() else []}
+    conn = HTTPConnection("127.0.0.1", access["port"], timeout=650)
+    try:
+        conn.request("POST", "/api/jobs/" + job.name + "/voice-references", json.dumps(body),
+                     {"Content-Type": "application/json", "X-Studio-Voice": access["token"]})
+        response = conn.getresponse()
+        result = json.load(response)
+        if response.status != 200:
+            raise ValueError(result.get("error") or "工作台无法准备角色音色，请继续原任务。")
+    except (OSError, IncompleteRead) as exc:
+        raise ValueError("无法连接本机音色库，请在工作台继续原任务。") from exc
+    finally:
+        conn.close()
+    return result["links"]
+
+
+def payload(folder, request, links=None):
     src = {"prompt": request["prompt"]}
     media = []
+    if request.get("recording") or (folder / "reference-sources.json").is_file():
+        raise ValueError("旧版录音视频任务已停用。请在镜头详情生成台词配音。")
     for name in request.get("refs", []):
         path = folder / Path(name).name
         image = base64.b64encode(path.read_bytes()).decode("ascii")
         mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
         media.append({"type": "reference_image", "url": f"data:{mime};base64," + image})
+    direction, voices = voice_prompt(request)
+    if voices:
+        if not isinstance(links, list) or len(links) != len(voices) or any(
+                not isinstance(u, str) or not u.startswith("https://") for u in links):
+            raise ValueError("角色音色样音不完整，请继续原任务重新准备。")
+        media.extend({"type": "reference_audio", "url": link} for link in links)
+        src["prompt"] += direction
+        if len(src["prompt"]) > 20000:
+            raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
     if media:
         src["media"] = media
     return {"model": "wan3.0-video", "input": src, "parameters": {
@@ -75,7 +136,18 @@ def payload(folder, request):
         "duration": request["duration"], "audio": True}}
 
 
+class UnavailableVoice(ValueError):
+    pass
+
+
 def submit_once(folder, key, request):
+    try:
+        return submit_attempt(folder, key, request)
+    except UnavailableVoice:
+        return submit_attempt(folder, key, request)
+
+
+def submit_attempt(folder, key, request):
     # Commit the claim before the POST. A lost response must never replay a paid request.
     with closing(sqlite3.connect(folder / "submission.sqlite3", timeout=10)) as con, con:
         con.execute("CREATE TABLE IF NOT EXISTS submission (id INTEGER PRIMARY KEY, task TEXT)")
@@ -97,9 +169,13 @@ def submit_once(folder, key, request):
             if len(text) > 20000:
                 raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
             request = {**request, "prompt": text}
-        data = payload(folder, request)
+        direction, voices = voice_prompt(request)
+        if voices and len(request["prompt"] + direction) > 20000:
+            raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
+        links = voice_links(folder, voices) if voices else []
+        data = payload(folder, request, links)
         if request.get("kind") == "video":
-            atomic_json(folder / "submitted-prompt.json", {"prompt": request["prompt"]})
+            atomic_json(folder / "submitted-prompt.json", {"prompt": data["input"]["prompt"]})
         ensure_job_exists(folder)
         con.execute("INSERT INTO submission VALUES(1,NULL)")
         con.commit()
@@ -107,8 +183,14 @@ def submit_once(folder, key, request):
             result = remote(SUBMIT, key, data)
         except ApiError as exc:
             if exc.status in (400, 401, 403, 404, 413, 422, 429):
+                rejected = bool(voices and exc.status in (400, 403, 404, 422) and re.search(
+                    r"not found or inaccessible|resource not found|expired.*url|url.*expired", str(exc), re.I))
+                if rejected:
+                    atomic_json(folder / "voice-rejected.json", [hashlib.sha256(u.encode()).hexdigest() for u in links])
                 con.execute("DELETE FROM submission WHERE id=1")
                 con.commit()
+                if rejected:
+                    raise UnavailableVoice("万相未能读取音色样音，请在工作台继续原任务以更新链接。") from None
             raise
         task = result.get("output", {}).get("task_id")
         if not task:
@@ -184,7 +266,24 @@ def retrieve_result(folder, key, task):
         if status == "SUCCEEDED":
             ensure_job_exists(folder)
             download(out["video_url"], folder / "video.mp4")
-            atomic_json(folder / "result.json", {"task_id": task, "usage": last.get("usage", {})})
+            usage = last.get("usage") or {}
+            receipt = folder / "video-receipt.json"
+            if not receipt.exists():
+                # The signed link and its duration allow later video edits to reuse the generated clip.
+                duration = usage.get("output_video_duration")
+                if duration is None and (folder / "input.json").is_file():
+                    duration = json.loads((folder / "input.json").read_text("utf-8-sig")).get("duration")
+                finished = time.time()
+                if out.get("end_time"):
+                    try:
+                        date = datetime.fromisoformat(out["end_time"])
+                        if date.tzinfo is None:
+                            date = date.replace(tzinfo=timezone(timedelta(hours=8)))
+                        finished = min(finished, date.timestamp())
+                    except (TypeError, ValueError):
+                        pass
+                atomic_json(receipt, {"url": out["video_url"], "duration": duration, "expires_at": finished + 86400})
+            atomic_json(folder / "result.json", {"task_id": task, "usage": usage})
             return
         if status in ("FAILED", "CANCELED", "UNKNOWN"):
             raise RuntimeError(str(out.get("message") or "百炼任务已结束，状态为 " + status)[:500])
@@ -210,7 +309,7 @@ def main():
         message = str(exc)
         if secret:
             message = message.replace(secret, "[redacted]")
-        atomic_json(folder / "error.json", {"message": message[:500]})
+        atomic_json(folder / "error.json", {"message": redact_urls(message)[:500]})
         print("视频任务未完成，详情已返回本地工作台。")
         return 1
     print("视频已保存，工作台将自动导入。")

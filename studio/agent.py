@@ -1,22 +1,25 @@
 import ctypes
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 
 from .chat import Conversation, transcript
-from .assets import CATEGORIES, SIZES, add_asset, asset_fields, describe_assets, shot_image_ids
-from . import continuity, export, image_tool, quickfilm
-from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, shot_assets, shot_by_id, string, uid
+from .assets import CATEGORIES, SIZES, add_asset, asset_fields, character_voice, describe_assets, shot_image_ids
+from . import audio_tool, continuity, export, image_tool, quickfilm, recordings, reference_files, voice_profiles, wan_cast
+from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import shot_references
 from .wan_tool import ORIGIN, SUBMIT, atomic_json
 
@@ -84,6 +87,11 @@ IMAGE = """用户已在映格填写资产名称、类别、画面描述和尺寸
 等待时间可能较长。如下载中断，可在本次会话再次运行同一命令取回原图。请以脚本写入的结果为准。
 命令为 COMMAND"""
 
+SPEECH = """用户已在映格确认本镜头的台词和音色。请在当前工作目录用 shell 执行下方命令。
+脚本从 input.json 读取原文与音色，通过百炼套餐生成配音并下载 WAV。保留用户的原文。
+如下载中断，可再次执行同一命令取回已生成的音频。完成后告知用户回到镜头详情试听。
+命令为 COMMAND"""
+
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -93,17 +101,29 @@ class Agent:
     def __init__(self, store, install):
         self.store, self.install = store, Path(install)
         self.secret_file = store.root / "token.dpapi"
+        self.music_secret_file = store.root / "tokenhub.dpapi"
+        self.upload_secret_file = store.root / "media-upload.dpapi"
         self.config_file = store.root / "providers.json"
         self.volatile_key = ""
+        self.volatile_music_key = ""
+        self.volatile_upload_key = ""
         self.sessions = {}
+        self.voice_secret = secrets.token_bytes(32)
+        self.voice_port = None
+        self.next_reference_cleanup = 0
+        self.reference_cleanup_thread = None
         self.lock = RLock()
         if not self.config_file.exists():
             self.save_providers({})
 
     def providers(self):
-        return {**read_json(self.config_file), "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT}
+        return {**read_json(self.config_file), "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT,
+                "speechModel": audio_tool.SPEECH_MODEL, "speechVoices": audio_tool.VOICES, "musicModel": audio_tool.MUSIC_MODEL}
 
-    def save_providers(self, values, key=None):
+    def voice_token(self, jid):
+        return hmac.digest(self.voice_secret, jid.encode(), "sha256").hex()
+
+    def save_providers(self, values, key=None, music_key=None, upload_key=None):
         ds = values.get("textModel", MODEL)
         base = clean_url(values.get("textBase", BASE))
         video = values.get("videoModel", "wan3.0-video")
@@ -116,8 +136,21 @@ class Agent:
                 "videoQuery": ORIGIN + "/api/v1/tasks/{task_id}",
                 "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT}
         with self.lock:
+            if upload_key is not None:
+                upload_key = string(upload_key, 2048)
+                if upload_key and (not upload_key.startswith("sk-") or upload_key.startswith("sk-sp-")
+                                   or any(ch.isspace() for ch in upload_key)):
+                    raise Problem("请填写北京地域的常规百炼 API Key，用于音色复刻。")
+            if music_key is not None:
+                music_key = string(music_key, 2048)
+                if music_key.startswith("sk-sp-") or any(ch.isspace() for ch in music_key):
+                    raise Problem("配乐需要腾讯云 TokenHub API Key，请核对密钥来源。")
             if key is not None:
                 self.save_key(key)
+            if music_key is not None:
+                self.volatile_music_key = self.store_secret(self.music_secret_file, music_key)
+            if upload_key is not None:
+                self.volatile_upload_key = self.store_secret(self.upload_secret_file, upload_key)
             atomic_json(self.config_file, spec)
 
     def key(self):
@@ -125,19 +158,33 @@ class Agent:
             return dpapi(self.secret_file.read_bytes(), True).decode()
         return self.volatile_key or os.environ.get(ENV_KEY, "") or os.environ.get("TOKEN_PLAN_API_KEY", "")
 
+    def music_key(self):
+        if os.name == "nt" and self.music_secret_file.exists():
+            return dpapi(self.music_secret_file.read_bytes(), True).decode()
+        return self.volatile_music_key or os.environ.get(audio_tool.MUSIC_ENV, "")
+
+    def upload_key(self):
+        if os.name == "nt" and self.upload_secret_file.exists():
+            return dpapi(self.upload_secret_file.read_bytes(), True).decode()
+        return self.volatile_upload_key or os.environ.get(recordings.UPLOAD_ENV, "")
+
     def save_key(self, value):
         value = string(value, 512)
         if value and (not value.startswith("sk-sp-") or any(ch.isspace() for ch in value)):
             raise Problem("请填写以 sk-sp- 开头的百炼 Token Plan 专属 Key。")
+        self.volatile_key = self.store_secret(self.secret_file, value)
+
+    @staticmethod
+    def store_secret(path, value):
         if not value:
-            self.volatile_key = ""
-            self.secret_file.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         elif os.name == "nt":
-            tmp = self.secret_file.with_suffix("." + uid() + ".tmp")
+            tmp = path.with_suffix("." + uid() + ".tmp")
             tmp.write_bytes(dpapi(value.encode()))
-            os.replace(tmp, self.secret_file)
+            os.replace(tmp, path)
         else:
-            self.volatile_key = value
+            return value
+        return ""
 
     def cli(self):
         node = shutil.which("node")
@@ -186,8 +233,9 @@ class Agent:
             if not project["brief"].strip():
                 raise Problem("请填写创作简报，或选择人物和场景资产图。")
             return meta, refs, BOARD
-        if kind in ("prompt", "video") and shot:
-            meta["kind"] = kind
+        single_video = kind == "video"
+        if (kind == "prompt" or single_video) and shot:
+            meta["kind"] = "video" if single_video else "prompt"
             meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
             meta["contextId"] = continuity.signature(meta["previousShots"])
             meta["shot"] = {k: shot[k] for k in ("title", "visual", "camera", "duration", "line", "prompt")}
@@ -206,9 +254,9 @@ class Agent:
             meta["requireContinuityPrompt"] = has_history and adopted != {"history": meta["contextId"], "text": text_digest}
             refs = list(dict.fromkeys(refs))
             meta["referenceLabels"] = ["、".join(label for key, label in references if key == file) for file in refs]
-        if kind not in ("video", "rough") or (kind == "video" and not shot):
+        if (not single_video and kind != "rough") or (single_video and not shot):
             raise Problem("请选择要生成的镜头。")
-        shots = [shot] if kind == "video" else project["shots"]
+        shots = [shot] if single_video else project["shots"]
         duration = sum(s["duration"] for s in shots)
         if not 2 <= duration <= 30:
             raise Problem("万相单次支持 2–30 秒，请调整分镜时长或逐镜生成。")
@@ -230,7 +278,7 @@ class Agent:
         meta.update(prompt="\n".join(parts), duration=duration)
         if len(meta["prompt"]) > 20000:
             raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
-        if kind == "video":
+        if single_video:
             meta["referenceText"] = "".join(labels)
         return meta, refs, CONTINUOUS_WAN if meta.get("requireContinuityPrompt") else WAN
 
@@ -260,7 +308,7 @@ class Agent:
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
             "modelProviders": {"openai": [provider]}})
         self.write_inputs(folder, meta, refs)
-        if kind in ("video", "rough", "image", "quick"):
+        if kind in ("video", "rough", "image", "quick", "speech"):
             is_wan = kind in ("video", "rough")
             exe = Path(sys.executable)
             if exe.name.lower() == "pythonw.exe":
@@ -280,7 +328,7 @@ class Agent:
                     calls.append(f"第 {i} 段 " + self.shell_command(folder, f"run-part-{i:02}", [*args, str(i)]))
                 command = command.replace("COMMANDS", "\n".join(calls))
             else:
-                command = command.replace("COMMAND", self.shell_command(folder, "run-wan" if is_wan else "run-image", args))
+                command = command.replace("COMMAND", self.shell_command(folder, "run-wan" if is_wan else "run-" + kind, args))
         (commands / "studio-task.md").write_text(command, encoding="utf-8")
 
     @staticmethod
@@ -292,15 +340,49 @@ class Agent:
             "\r\nif errorlevel 1 (\r\n  if exist error.json type error.json\r\n  exit /b 1\r\n)\r\n").encode())
         return "cmd.exe /d /c " + name + ".cmd"
 
-    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None):
+    def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None):
+        if kind == "lipsync":
+            raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
             p = self.store.get(con, pid, revision)
             draft = p
+            roles, changes = [], {}
+            if cast or lines:
+                if kind not in ("video", "rough") or (kind == "rough" and sid):
+                    raise Problem("角色音色仅可用于本次视频生成。")
+                shots = [shot_by_id(p, sid)] if kind == "video" else p["shots"]
+                assets = {a["id"]: a for s in shots for a in shot_assets(p, s)}
+                roles = wan_cast.selection(con, cast, assets)
+                if lines is not None:
+                    if not roles or not isinstance(lines, dict) or set(lines) - {s["id"] for s in shots}:
+                        raise Problem("台词与本次镜头不匹配。")
+                    for s in shots:
+                        if s["id"] in lines:
+                            line = string(lines[s["id"]], 12000)
+                            if s["line"] != line:
+                                s["line"] = changes[s["id"]] = line
             if board_brief is not None:
                 if kind != "board" or not isinstance(board_brief, dict):
                     raise Problem("创作简报格式无效。")
                 draft = edit_brief(con, dict(p), board_brief)
-        meta, refs, command = self.prepare(draft, kind, sid, image)
+        if kind in ("music", "speech"):
+            shot = shot_by_id(p, sid) if sid is not None else None
+            profile = None
+            if kind == "speech" and isinstance(audio, dict) and "profileId" in audio:
+                profile = voice_profiles.lookup(self.store, audio["profileId"])
+            meta, refs, command = audio_tool.prepare(p, shot, kind, audio, profile), [], SPEECH
+        else:
+            meta, refs, command = self.prepare(draft, kind, sid, image)
+        if kind == "image" and image.get("voice"):
+            with self.store.db() as con:
+                meta["voice"] = character_voice(con, meta["category"], image["voice"])
+        if roles:
+            numbers = {aid: refs.index(a["file"]) + 1 for aid, a in assets.items() if a["file"] in refs}
+            meta["voiceCast"] = wan_cast.for_images(roles, numbers)
+            meta["voiceLines"] = "\n".join(f"第{i}镜：{s['line']}" if len(shots)>1 else s["line"]
+                                         for i, s in enumerate(shots, 1) if s["line"])
+            meta["baseDubbing"] = (shots[0].get("dubbing") or {}).get("file") if kind == "video" else None
+            command += "\n角色与音色已经在工作台选定。保留 input.json 中的角色和台词，直接执行上述视频命令。"
         if kind == "board":
             new_name = None
             if draft["name"] != p["name"]:
@@ -308,18 +390,77 @@ class Agent:
             elif p["shots"] or p["script"]:
                 new_name = draft["name"][:90] + " · 新分镜"
             meta["boardDraft"] = {"sourceRevision": p["revision"], "newProjectName": new_name}
-        self.require_ready()
+        if kind == "music":
+            if not self.music_key():
+                raise Problem("请在套餐设置中填写腾讯云 TokenHub API Key，并开通 MiniMax 音乐生成。")
+        else:
+            self.require_ready()
+        if kind in ("music", "speech"):
+            # Resume interrupted transfers and submitted jobs before creating another paid request.
+            with self.store.db() as con:
+                self.store.get(con, pid, p["revision"])
+                last = con.execute("SELECT id,status FROM jobs WHERE project=? AND shot IS ? AND kind=? ORDER BY rowid DESC LIMIT 1",
+                                   (pid, sid, kind)).fetchone()
+            if last and last["status"] in ("error", "paused"):
+                manifest = self.store.root / "runs" / last["id"] / "input.json"
+                if manifest.is_file():
+                    saved = read_json(manifest)
+                    if all(saved.get(k) == v for k, v in meta.items()):
+                        if kind == "music":
+                            self.launch_music(last["id"])
+                        else:
+                            self.launch(last["id"])
+                        return last["id"]
         with tempfile.TemporaryDirectory(dir=self.store.root / "runs") as tmp:
             prepared = Path(tmp) / "prepared"
-            self.write_run(prepared, kind, meta, refs, command)
-            jid = self.store.add_job(pid, sid, kind, "等待 Qwen Code 交互会话", expected=p["revision"], prepared=prepared,
-                                     brief_assets=draft["briefAssetIds"] if kind == "board" else None)
+            if kind == "music":
+                prepared.mkdir()
+                atomic_json(prepared / "input.json", meta)
+            else:
+                self.write_run(prepared, kind, meta, refs, command)
+            message = "正在准备生成配乐" if kind == "music" else "等待 Qwen Code 交互会话"
+            jid = self.store.add_job(pid, sid, kind, message, expected=p["revision"], prepared=prepared,
+                                     brief_assets=draft["briefAssetIds"] if kind == "board" else None,
+                                     voice_cast=roles, line_changes=changes)
         try:
-            self.launch(jid, new=True)
+            if kind == "music":
+                self.launch_music(jid, new=True)
+            else:
+                self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
+            if roles:
+                return jid  # The cast and dialogue are already saved; resume this job in the task list.
             raise
         return jid
+
+    def launch_music(self, jid, new=False):
+        key = self.music_key()
+        if not key:
+            raise Problem("请先在套餐设置中配置腾讯云 TokenHub API Key。")
+        folder = self.store.root / "runs" / jid
+        with self.store.db(write=True) as con:
+            row = con.execute("SELECT kind,status,owner,project FROM jobs WHERE id=?", (jid,)).fetchone()
+            if not row or row["kind"] != "music" or row["status"] not in ("running", "paused", "error"):
+                raise Problem("这条配乐任务已经结束。", 409)
+            if not new and row["status"] == "running" and process_alive(row["owner"]):
+                raise Problem("配乐正在生成，可以在这里查看进度。", 409)
+            self.store.check_audio_job(con, row["project"], None, "music", jid)
+            (folder / "error.json").unlink(missing_ok=True)
+            con.execute("UPDATE jobs SET status='running',owner=?,message='正在生成整片配乐' WHERE id=?", (os.getpid(), jid))
+
+        def finish():
+            audio_tool.execute(folder, "music", key)
+            try:
+                self.sync(self.store.job(jid))
+            except Problem as exc:
+                if exc.status != 404:
+                    raise
+        try:
+            Thread(target=finish, daemon=True).start()
+        except RuntimeError as exc:
+            self.store.set_job(jid, "error", "配乐任务未能启动，请继续原任务。")
+            raise Problem("配乐任务未能启动。") from exc
 
     def start_quick(self, data):
         request_id = data.get("requestId")
@@ -346,8 +487,9 @@ class Agent:
                 p["quickJob"] = jid
                 p["quickAssets"] = spec["assetIds"]
                 self.store.put(con, p)
-                con.execute("""INSERT INTO jobs(id, project, kind, status, message, created)
-                               VALUES(?,?,'quick','paused','等待连接创作对话',?)""", (jid, p["id"], now()))
+                con.execute("""INSERT INTO jobs(id, project, kind, status, message, created,voice_cast)
+                               VALUES(?,?,'quick','paused','等待连接创作对话',?,?)""",
+                            (jid, p["id"], now(), json.dumps(meta["voiceCast"]) if meta.get("voiceCast") else None))
                 con.execute("INSERT INTO quick_requests VALUES(?,?,?)", (request_id, digest, jid))
                 runs = self.store.root / "runs"
                 with tempfile.TemporaryDirectory(dir=runs) as tmp:
@@ -381,6 +523,11 @@ class Agent:
         folder = self.store.root / "runs" / jid
         with self.lock:
             job = self.store.job(jid)
+            if job["kind"] == "lipsync":
+                raise Problem("这条旧任务仅支持查看历史记录。", 410)
+            needs_voice_service = bool(job["voice_cast"])
+            if job["kind"] == "music":
+                raise Problem("配乐通过腾讯云生成，可在任务与导出查看进度。", 409)
             if job["kind"] == "export" or (job["status"] == "closed" and prompt):
                 raise Problem("该任务已关闭。", 409)
             active = self.sessions.get(jid)
@@ -393,6 +540,8 @@ class Agent:
                 return
             self.require_ready()
             env = os.environ.copy()
+            env.pop(audio_tool.MUSIC_ENV, None)
+            env.pop(recordings.UPLOAD_ENV, None)
             env[ENV_KEY] = self.key()
             env["OPENAI_API_KEY"] = env[ENV_KEY]
             env["OPENAI_BASE_URL"] = self.providers()["textBase"]
@@ -408,11 +557,15 @@ class Agent:
             visual_job = job["kind"] in ("prompt", "quick") or bool(job["brief_assets"]) or (
                 job["kind"] == "video" and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
-                job = con.execute("SELECT status,owner,chat_owner,project,shot FROM jobs WHERE id=?", (jid,)).fetchone()
+                job = con.execute("SELECT status,owner,chat_owner,project,shot,kind FROM jobs WHERE id=?", (jid,)).fetchone()
                 if not job:
                     raise Problem("任务已删除。", 404)
+                if job["kind"] == "speech" and prompt and job["status"] not in ("done", "closed"):
+                    self.store.check_audio_job(con, job["project"], job["shot"], job["kind"], jid)
                 if process_alive(job["chat_owner"]) or (job["status"] == "running" and process_alive(job["owner"])):
                     raise Problem("此任务仍在另一个工作台或旧版会话中运行。结束原会话后可在这里继续。", 409)
+                if needs_voice_service:
+                    atomic_json(folder / "voice-service.json", {"port": self.voice_port, "token": self.voice_token(jid)})
                 if upgrade and "previousShots" not in read_json(folder / "input.json"):
                     temp, revision, command = upgrade
                     self.store.get(con, job["project"], revision)
@@ -451,8 +604,8 @@ class Agent:
 
     def chat(self, jid):
         job = self.store.job(jid)
-        if job["kind"] == "export":
-            raise Problem("本地导出没有创作对话。", 404)
+        if job["kind"] in ("export", "music"):
+            raise Problem("请在任务与导出查看这条任务。", 404)
         with self.lock:
             session = self.sessions.get(jid)
             if session and session.phase != "offline":
@@ -501,11 +654,26 @@ class Agent:
         for session in removed:
             session.stop()
 
+    def cleanup_reference_files(self):
+        with self.lock:
+            if time.monotonic() < self.next_reference_cleanup or (self.reference_cleanup_thread and self.reference_cleanup_thread.is_alive()):
+                return
+            self.next_reference_cleanup = time.monotonic() + 30
+            ids = reference_files.cleanup_candidates(self.store)
+            if ids:
+                def clean():
+                    try:
+                        reference_files.cleanup(self.store, ids, self.upload_key())
+                    except Problem:
+                        pass  # Keep the ledger and retry when this account's Key is available.
+                self.reference_cleanup_thread = Thread(target=clean, daemon=True)
+                self.reference_cleanup_thread.start()
+
     def sync(self, job):
-        video_job = job["kind"] in ("video", "rough")
+        video_job = job["kind"] in ("video", "rough", "lipsync")
         if job["kind"] == "export" or job["status"] not in ("running", "paused", "error", "ready"):
             return
-        if job["status"] == "error" and not (video_job or job["kind"] in ("image", "quick")):
+        if job["status"] == "error" and not (video_job or job["kind"] in ("image", "quick", "music", "speech")):
             return
         jid = job["id"]
         folder = self.store.root / "runs" / jid
@@ -516,18 +684,24 @@ class Agent:
             result = folder / "result.json"
             error = folder / "error.json"
             if not result.is_file():
+                if job["kind"] == "lipsync":
+                    if job["status"] == "running" and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
+                        self.store.set_job(jid, "paused", "旧版任务已停止，可查看原对话。", expected="running")
+                    return
                 if error.is_file():
                     failure = read_json(error)
                     failed_part = failure.get("failedPart") if job["kind"] == "quick" else None
                     info = json.dumps({"failedPart": failed_part}) if type(failed_part) is int else None
-                    if job["status"] != "error" or job["result"] != info:
-                        self.store.set_job(jid, "error", str(failure.get("message", "任务失败"))[:500], info, expected=job["status"])
+                    message = str(failure.get("message", "任务失败"))[:500]
+                    if job["status"] != "error" or job["result"] != info or job["message"] != message:
+                        self.store.set_job(jid, "error", message, info, expected=job["status"])
                 elif session and (session.phase == "offline" or session.failure):
                     if job["status"] == "running":
                         self.store.set_job(jid, "paused", session.failure or "会话已暂停，可以继续对话。", expected="running")
                 elif not session and job["owner"] and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
                     if job["status"] == "running":
-                        self.store.set_job(jid, "paused", "上次会话已关闭，可以继续同一任务。", expected="running")
+                        message = "上次配乐任务已中断，可继续原任务。" if job["kind"] == "music" else "上次会话已关闭，可以继续同一任务。"
+                        self.store.set_job(jid, "paused", message, expected="running")
                 else:
                     label = None
                     if session and session.pending:
@@ -537,7 +711,9 @@ class Agent:
                     elif (folder / "progress.json").is_file():
                         progress = read_json(folder / "progress.json")
                         label = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频",
-                                 "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图"}.get(progress.get("status"))
+                                 "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图",
+                                 "AUDIO_GENERATING": "千问正在生成配音" if job["kind"] == "speech" else "MiniMax 正在生成配乐",
+                                 "AUDIO_DOWNLOADING": "正在下载音频"}.get(progress.get("status"))
                         if job["kind"] == "quick":
                             label = quickfilm.status_message(folder, progress)
                     elif session:
@@ -557,12 +733,17 @@ class Agent:
                 out = json.loads(raw.decode("utf-8-sig"))
                 if not isinstance(out, dict):
                     raise Problem("会话结果应为 JSON 对象。")
-                if job["kind"] == "quick":
+                if job["kind"] in ("music", "speech"):
+                    audio_tool.import_result(self.store, job, folder)
+                elif job["kind"] == "quick":
                     if out.get("completed") is not True:
                         raise Problem("正在等待完整视频文件。")
                     quickfilm.import_finished(self.store, job, folder)
                 elif job["kind"] == "image":
-                    fields = asset_fields(read_json(folder / "input.json"), require_prompt=True)
+                    image_spec = read_json(folder / "input.json")
+                    fields = asset_fields(image_spec, require_prompt=True)
+                    if image_spec.get("voice"):
+                        fields["voice"] = image_spec["voice"]
                     file = "media/" + jid + ".png"
                     dest = self.store.asset(file)
                     with self.store.db(write=True) as con:
@@ -583,6 +764,10 @@ class Agent:
                             return
                         p = self.store.get(con, job["project"])
                         take = dict(id=jid, file="media/" + jid + ".mp4", source="万相", task=out.get("task_id", ""))
+                        if job["voice_cast"]:
+                            spec = read_json(folder / "input.json")
+                            take.update(voiceCast=json.loads(job["voice_cast"]), baseDubbing=spec.get("baseDubbing"))
+                        message = "视频已导入"
                         if job["kind"] == "rough":
                             p["roughs"].append(take)
                         else:
@@ -591,11 +776,19 @@ class Agent:
                             if record.is_file():
                                 take["prompt"] = read_json(record)["prompt"]
                             s["takes"].append(take)
-                            s["selected"] = jid
+                            if job["kind"] == "lipsync":
+                                ref = read_json(folder / "input.json")["recording"]
+                                take.update(source="万相 · 录音对口型", lipSync=ref)
+                                if (s.get("voiceReference") or {}).get("id") == ref["id"] and s["selected"] == ref["baseSelected"]:
+                                    s["selected"] = jid
+                                else:
+                                    message = "录音或选用版本已变更，生成结果已加入镜头版本"
+                            else:
+                                s["selected"] = jid
                         if not dest.exists():
                             (folder / "video.mp4").replace(dest)
                         self.store.put(con, p)
-                        con.execute("UPDATE jobs SET status='done',message='视频已导入' WHERE id=?", (jid,))
+                        con.execute("UPDATE jobs SET status='done',message=? WHERE id=?", (message, jid))
                 else:
                     if job["kind"] == "board":
                         script = string(out.get("script"), 30000)

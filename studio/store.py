@@ -184,9 +184,20 @@ class Store:
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, prompt TEXT NOT NULL,
                 file TEXT UNIQUE NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0)""")
+            if "voice" not in {r["name"] for r in con.execute("PRAGMA table_info(image_assets)")}:
+                con.execute("ALTER TABLE image_assets ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
             con.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated TEXT NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS quick_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, job TEXT NOT NULL UNIQUE)")
+            con.execute("""CREATE TABLE IF NOT EXISTS voice_profiles (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, model TEXT NOT NULL, digest TEXT NOT NULL,
+                voice_id TEXT, status TEXT NOT NULL, submitted REAL NOT NULL, UNIQUE(model, digest))""")
+            if "sample" not in {r["name"] for r in con.execute("PRAGMA table_info(voice_profiles)")}:
+                con.execute("ALTER TABLE voice_profiles ADD COLUMN sample BLOB")
             con.execute("CREATE TABLE IF NOT EXISTS retained_exports (id TEXT PRIMARY KEY, project TEXT NOT NULL)")
+            # Keep ownership even when a task is deleted so only our uploaded copies are reclaimed.
+            con.execute("""CREATE TABLE IF NOT EXISTS reference_uploads (
+                file_id TEXT PRIMARY KEY, job TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
+                head TEXT NOT NULL, created REAL NOT NULL, retired INTEGER NOT NULL DEFAULT 0)""")
             con.execute(history.ARCHIVE_SCHEMA)
             con.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, shot TEXT, kind TEXT NOT NULL,
@@ -199,6 +210,8 @@ class Store:
                 con.execute("ALTER TABLE jobs ADD COLUMN chat_owner INTEGER")
             if "brief_assets" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN brief_assets TEXT")
+            if "voice_cast" not in columns:
+                con.execute("ALTER TABLE jobs ADD COLUMN voice_cast TEXT")
             history.link_older_boards(con, self.root)
             if first_workspace:
                 self.put(con, sample())
@@ -360,17 +373,37 @@ class Store:
                 raise Problem("任务不存在。", 404)
             return dict(row)
 
-    def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None):
+    @staticmethod
+    def check_audio_job(con, pid, sid, kind, jid=""):
+        row = con.execute("""SELECT 1 FROM jobs WHERE project=? AND shot IS ? AND kind=? AND id!=?
+                             AND status IN ('running','paused') LIMIT 1""", (pid, sid, kind, jid)).fetchone()
+        if row:
+            raise Problem("已有同一音轨的生成任务，请在「任务与导出」查看或继续原任务。", 409)
+
+    def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None, export_mix=None,
+                narration_source=None, voice_cast=None, line_changes=None):
         jid = uid()
         with self.db(write=True) as con:
             project = self.get(con, pid, expected)
             if sid is not None:
                 shot_by_id(project, sid)
+            if kind in ("music", "speech"):
+                self.check_audio_job(con, pid, sid, kind)
             if brief_assets:
                 selected_assets(con, brief_assets, project["briefAssetIds"])
-            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind == "export" else None,
-                         json.dumps(brief_assets) if brief_assets else None))
+            if line_changes:
+                for shot_id, line in line_changes.items():
+                    shot_by_id(project, shot_id)["line"] = line
+                self.put(con, project)
+            if export_mix is not None and (export_mix != project.get("audioMix") or
+                                           narration_source is not None and narration_source != project.get("narrationSource")):
+                project["audioMix"] = export_mix
+                if narration_source is not None:
+                    project["narrationSource"] = narration_source
+                self.put(con, project)
+            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets,voice_cast) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind in ("export", "music") else None,
+                         json.dumps(brief_assets) if brief_assets else None, json.dumps(voice_cast) if voice_cast else None))
             if prepared is not None:
                 prepared.rename(self.root / "runs" / jid)
         return jid

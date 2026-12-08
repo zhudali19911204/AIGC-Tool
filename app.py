@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import io
 import os
 import secrets
 import shutil
@@ -24,6 +25,10 @@ if __name__ == "__main__" and "--image-worker" in sys.argv:
     from studio.image_tool import main
     raise SystemExit(main())
 
+if __name__ == "__main__" and "--speech-worker" in sys.argv:
+    from studio.audio_tool import main
+    raise SystemExit(main())
+
 if __name__ == "__main__" and "--quick-worker" in sys.argv:
     from studio.quickfilm import main
     raise SystemExit(main(Path.cwd(), sys.argv[-1]))
@@ -32,8 +37,8 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import export, history, quickfilm
-from studio.assets import add_asset, asset_fields, assign_assets, save_reference
+from studio import export, history, quickfilm, voice_profiles, wan_cast
+from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
 from studio.store import (Problem, Store, edit_brief, edit_shot, new_project, new_shot,
@@ -53,7 +58,13 @@ def create_app(data_dir):
     def local_only():
         if request.host.partition(":")[0].lower() not in ("localhost", "127.0.0.1"):
             raise Problem("请从本机工作台访问。", 403)
-        if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if agent.voice_port is None:
+            agent.voice_port = int(request.environ["SERVER_PORT"])
+        if request.endpoint == "job_voice_links":
+            jid = request.view_args["jid"]
+            if not secrets.compare_digest(request.headers.get("X-Studio-Voice", ""), agent.voice_token(jid)):
+                raise Problem("本次音色会话已结束，请在工作台继续原任务。", 403)
+        elif request.method not in ("GET", "HEAD", "OPTIONS"):
             if not secrets.compare_digest(request.headers.get("X-Studio-Token", ""), token):
                 raise Problem("窗口会话已更新，请刷新工作台。", 403)
 
@@ -92,7 +103,8 @@ def create_app(data_dir):
         return send_file(path, conditional=True, as_attachment=request.args.get("download") == "1")
 
     def config():
-        return {"hasKey": bool(agent.key()), "qwen": bool(agent.cli()), "ffmpeg": bool(export.ffmpeg()),
+        return {"hasKey": bool(agent.key()), "hasMusicKey": bool(agent.music_key()), "hasUploadKey": bool(agent.upload_key()),
+                "qwen": bool(agent.cli()), "ffmpeg": bool(export.ffmpeg()), "audioMix": True,
                 "dataDir": str(store.root), "persistentKey": os.name == "nt", **agent.providers()}
 
     @app.get("/api/settings")
@@ -102,8 +114,38 @@ def create_app(data_dir):
     @app.post("/api/settings")
     def save_settings():
         d = body()
-        agent.save_providers({**agent.providers(), **d}, d.get("key"))
+        agent.save_providers({**agent.providers(), **d}, d.get("key"), d.get("musicKey"), d.get("uploadKey"))
         return jsonify(config())
+
+    @app.get("/api/voice-profiles")
+    def list_voices():
+        return jsonify(voice_profiles.profiles(store))
+
+    @app.post("/api/voice-profiles")
+    def create_voice():
+        if request.is_json:
+            data = body()
+            profile = voice_profiles.enroll(store, agent.upload_key(), data.get("name"), existing=data)
+        else:
+            profile = voice_profiles.enroll(store, agent.upload_key(), request.form.get("name"), request.files.get("file"))
+        return jsonify(profile), 202 if profile["status"] == "pending" else 200
+
+    @app.post("/api/voice-profiles/<profile_id>/refresh")
+    def refresh_voice(profile_id):
+        return jsonify(voice_profiles.refresh(store, profile_id, agent.upload_key()))
+
+    @app.get("/api/voice-profiles/<profile_id>/sample")
+    def audition_voice(profile_id):
+        sample = voice_profiles.lookup(store, profile_id)["sample"]
+        if not sample:
+            raise Problem("此音色尚无本地样音。", 404)
+        return send_file(io.BytesIO(sample), mimetype="audio/wav")
+
+    @app.post("/api/jobs/<jid>/voice-references")
+    def job_voice_links(jid):
+        d = body()
+        return jsonify(links=wan_cast.references(store, jid, d.get("voices"), d.get("rejected", []),
+                                                 agent.key(), agent.upload_key()))
 
     def library_record(con, aid):
         row = con.execute("SELECT * FROM image_assets WHERE id=?", (aid,)).fetchone()
@@ -123,6 +165,7 @@ def create_app(data_dir):
     @app.post("/api/assets")
     def import_asset():
         fields = asset_fields(request.form)
+        fields["voice"] = request.form.get("voice", "")
         if "file" not in request.files:
             raise Problem("请选择一张要导入的图片。")
         aid = uid()
@@ -146,8 +189,9 @@ def create_app(data_dir):
             fields = asset_fields({**asset, **data})
             if "archived" in data and not isinstance(data["archived"], bool):
                 raise Problem("归档状态无效。")
-            con.execute("UPDATE image_assets SET name=?,category=?,prompt=?,archived=? WHERE id=?",
-                        (fields["name"], fields["category"], fields["prompt"], data.get("archived", asset["archived"]), aid))
+            voice = character_voice(con, fields["category"], data.get("voice", asset["voice"]))
+            con.execute("UPDATE image_assets SET name=?,category=?,prompt=?,archived=?,voice=? WHERE id=?",
+                        (fields["name"], fields["category"], fields["prompt"], data.get("archived", asset["archived"]), voice, aid))
             return jsonify(library_record(con, aid))
 
     @app.delete("/api/assets/<aid>")
@@ -180,6 +224,7 @@ def create_app(data_dir):
 
     @app.get("/api/projects")
     def projects():
+        agent.cleanup_reference_files()
         return jsonify(store.list_projects())
 
     @app.post("/api/quick-films")
@@ -248,6 +293,8 @@ def create_app(data_dir):
                 s["selected"] = selected
             if data.get("clearReference"):
                 s["reference"] = None
+            if "voiceReference" in data:
+                raise Problem("此入口已停用。请在「生成配音」中添加音色样本。", 410)
             if "assetIds" in data:
                 assign_assets(store, s, data["assetIds"])
         return jsonify(store.update(pid, change, data.get("revision")))
@@ -263,10 +310,14 @@ def create_app(data_dir):
         p = store.read(pid)
         mode = request.form.get("kind")
         sid = request.form.get("shot")
-        if mode not in ("reference", "video", "narration") or "file" not in request.files:
+        audio = mode in ("narration", "music")
+        if not (audio or mode in ("reference", "video")) or "file" not in request.files:
             raise Problem("请选择要导入的素材。")
-        if mode != "narration":
+        if not audio:
             shot_by_id(p, sid)
+        expected = request.form.get("revision", type=int) if audio else None
+        if audio and "revision" in request.form and (expected is None or expected < 0):
+            raise Problem("项目版本无效。")
         file = request.files["file"]
         suffix = Path(file.filename or "").suffix.lower()
         aid = uid()
@@ -282,11 +333,16 @@ def create_app(data_dir):
                 if b"ftyp" not in file.stream.read(32):
                     raise Problem("文件不是有效的 MP4。")
                 file.stream.seek(0)
-            file.save(store.asset(key))
         def attach(p):
-            if mode == "narration":
-                p["narration"] = key
-                p["narrationName"] = Path(file.filename or "旁白").name
+            if audio:
+                if not p.get(mode) and "audioMix" in p:
+                    p["audioMix"][mode] = 25 if mode == "music" else 100
+                p[mode] = key
+                p[mode + "Name"] = Path(file.filename).name
+                if mode == "narration":
+                    p["narrationSource"] = "file"
+                else:
+                    p.pop("musicPrompt", None)
             elif mode == "reference":
                 shot = shot_by_id(p, sid)
                 if len(shot.get("assetIds", [])) >= 10:
@@ -297,7 +353,11 @@ def create_app(data_dir):
                 s["takes"].append(dict(id=aid, file=key, source="本地导入", importPrompt=s["prompt"]))
                 s["selected"] = aid
         try:
-            return jsonify(store.update(pid, attach))
+            if mode != "reference":
+                file.save(store.asset(key))
+            if audio:
+                export.check_audio_file(store.asset(key))
+            return jsonify(store.update(pid, attach, expected))
         except Exception:
             store.asset(key).unlink(missing_ok=True)
             raise
@@ -305,7 +365,8 @@ def create_app(data_dir):
     @app.post("/api/projects/<pid>/jobs")
     def start_job(pid):
         d = body()
-        jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"), d.get("boardBrief"))
+        jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
+                           d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -313,10 +374,12 @@ def create_app(data_dir):
         agent.reap_deleted_sessions()
         for j in reversed(store.jobs(pid)):
             agent.sync(j)
+        agent.cleanup_reference_files()
         return jsonify(store.jobs(pid))
 
     @app.get("/api/history")
     def task_history():
+        agent.cleanup_reference_files()
         return jsonify(store.history())
 
     @app.get("/api/history/<jid>/archive")
@@ -345,7 +408,10 @@ def create_app(data_dir):
         job = store.job(jid)
         if job["kind"] == "export" or job["status"] in ("ready", "done", "closed"):
             raise Problem("这个任务不能继续。")
-        agent.launch(jid)
+        if job["kind"] == "music":
+            agent.launch_music(jid)
+        else:
+            agent.launch(jid)
         return jsonify(ok=True)
 
     @app.post("/api/jobs/<jid>/retry-part")
@@ -414,20 +480,27 @@ def create_app(data_dir):
         versions = None
         with store.db(write=True) as con:
             p = store.get(con, pid)
+            if "revision" in d and p["revision"] != d["revision"]:
+                raise Problem("项目已更新，请核对最新的分镜和音轨后再导出。", 409)
             if assembly or "versions" in d:
                 if mode != "film":
                     raise Problem("版本选择仅用于合成成片。")
-                if "revision" in d and p["revision"] != d["revision"]:
-                    raise Problem("项目已更新，请核对最新的分镜顺序和版本后再合成。", 409)
                 versions = export.select_versions(p, d.get("versions"), store.asset)
             export.validate(p, mode)
+            source = d.get("narrationSource", p.get("narrationSource", "file")) if "audioMix" in d else "file"
+            if source not in ("file", "shots"):
+                raise Problem("请选择分镜配音或整段旁白。")
+            p["narrationSource"] = source
+            levels = export.audio_levels(p, d, store.asset)
             scratch = export.pin_preview_assets(store, p) if mode == "preview" else None
         jid = None
         try:
-            jid = store.add_job(pid, None, "export", "正在准备分镜合成" if versions else "正在准备本地导出")
-            voice = p.get("narration") if d.get("narration") else None
+            jid = store.add_job(pid, None, "export", "正在准备分镜合成" if versions else "正在准备本地导出",
+                                expected=p["revision"], export_mix=levels if "audioMix" in d else None,
+                                narration_source=d.get("narrationSource"))
             threading.Thread(target=export.render,
-                             args=(store, p, jid, mode, bool(d.get("captions")), voice, scratch, versions), daemon=True).start()
+                             args=(store, p, jid, mode, bool(d.get("captions"))),
+                             kwargs={"scratch": scratch, "versions": versions, "levels": levels}, daemon=True).start()
         except Exception:
             if scratch:
                 scratch.cleanup()

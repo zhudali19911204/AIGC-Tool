@@ -7,7 +7,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import continuity, export, wan_tool
+from . import continuity, export, wan_cast, wan_tool
 from .assets import describe_assets, shot_image_ids
 from .store import Problem, QUALITIES, RATIOS, new_project, new_shot, pick, quick_shot_id, seconds, selected_assets, string
 
@@ -25,10 +25,13 @@ def settings(data):
     captions = data.get("captions", True)
     if not isinstance(captions, bool):
         raise Problem("请选择是否嵌入字幕。")
-    return dict(name=string(data.get("name", ""), 100), brief=string(data.get("brief", ""), 12000),
+    spec = dict(name=string(data.get("name", ""), 100), brief=string(data.get("brief", ""), 12000),
                 style=string(data.get("style", ""), 400), target=seconds(data.get("target", 15), 2, 600),
                 ratio=pick(data.get("ratio", "9:16"), RATIOS), quality=pick(data.get("quality", "720P"), QUALITIES),
                 assetIds=ids, captions=captions)
+    if data.get("cast"):
+        spec["cast"] = data["cast"]
+    return spec
 
 
 def divide(total, count):
@@ -43,9 +46,13 @@ def inputs(con, spec):
     total = spec["target"]
     segments = [[duration] for duration in divide(total, max(1, (total + 2) // 5))]
     name = spec["name"] or (spec["brief"][:24] if spec["brief"] else assets[0]["name"][:36] + " · 短片")
-    return ({**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segments": segments, "has_reference": True,
-             "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]},
-            [r["file"] for r in rows])
+    meta = {**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segments": segments,
+            "has_reference": True, "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]}
+    if "cast" in meta:
+        roles = wan_cast.selection(con, meta.pop("cast"), {r["id"]: r for r in rows})
+        wan_cast.for_images(roles, {})  # Named speakers without an image are included in every part.
+        meta["voiceCast"] = roles
+    return meta, [r["file"] for r in rows]
 
 
 INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」发起的交互创作。读取 input.json，观察本条消息附上的人物和场景图片。
@@ -53,6 +60,7 @@ INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」�
 segments 给出每段中各镜的秒数，例如 [[7]] 表示一段、一个 7 秒镜头。依序写同样数量的镜头。用写文件工具写 board.json，编码 UTF-8：
 {"script":"完整剧本","shots":[{"title":"镜头名称","visual":"画面动作","camera":"景别与运镜","line":"台词或旁白，可留空","prompt":"中文动态画面提示，不写图号","images":[1,2]}]}。
 images 是该镜使用的素材编号（从 1 开始）。给每镜选合适的图，让全部所选素材至少出现一次。控制台词长度以便在本镜时长内说完。
+若有 voiceCast，依角色名称编写对白。多人物对话在 line 中每行写「角色名：台词」，说话人物需出现在该镜所选 images 中，音色绑定由工作台处理。
 若 locked-board.json 已存在，分镜已用于生成，继续同一份分镜。依序在当前工作目录用 shell 工具单独执行以下各段命令，在本会话中展示进度和必要的工具确认。每条只处理指定的一段，逐段等待完成，不并发执行或包成循环。
 COMMANDS
 恢复任务时，跳过已有 part-NN/result.json 的段；若所有段已下载但尚无完整成片，运行最后一段的命令继续本地合成。
@@ -115,7 +123,11 @@ def requests_for(meta, project):
         prompt = "\n".join(filter(None, lines))
         if len(prompt) > 20000:
             raise Problem("单段合并提示词超过 20000 字，请缩短分镜提示词。")
-        parts.append(dict(prompt=prompt, refs=refs, duration=start, quality=meta["quality"], ratio=meta["ratio"]))
+        req = dict(prompt=prompt, refs=refs, duration=start, quality=meta["quality"], ratio=meta["ratio"])
+        cast = wan_cast.for_images(meta.get("voiceCast", []), {aid: n for n, aid in enumerate(used, 1)})
+        if cast:
+            req["voiceCast"] = cast
+        parts.append(req)
     return parts
 
 
@@ -206,7 +218,8 @@ def completed_shots(folder, meta, project):
         part = folder / f"part-{number:02}"
         task = read(part / "result.json")["task_id"]
         req = part / "input.json"
-        used = read(req).get("shotPrompts", []) if req.is_file() else []
+        spec = read(req) if req.is_file() else {}
+        used = spec.get("shotPrompts", [])
         start = 0
         for i, duration in enumerate(durations):
             shot = project["shots"][offset]
@@ -215,6 +228,9 @@ def completed_shots(folder, meta, project):
             if used:
                 shot["prompt"] = used[i]
             shot["takes"] = [dict(id=shot["id"], file=key, source="万相 · 快速出片", task=task, prompt=shot["prompt"])]
+            roles = [r for r in spec.get("voiceCast", []) if not r["assetId"] or r["assetId"] in shot["assetIds"]]
+            if roles:
+                shot["takes"][0]["voiceCast"] = roles
             shot["selected"] = shot["id"]
             yield shot, key, part, start
             start += duration

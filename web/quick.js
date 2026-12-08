@@ -1,10 +1,13 @@
+import {mountCasting} from "./casting.js";
+
 const $ = selector => document.querySelector(selector);
 const types = {character:"人物", scene:"场景"};
 const draftKey = "studio-quick-film-v1";
 
-export function createQuickFilm({api, esc, url, button, modal, close, fail, openJob}) {
+export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg, openJob}) {
   const form = $("#quick-form");
   let draft = {assetIds:[]}, images = [], picking = null, busy = false;
+  let profiles=[], readCast=()=>[], refreshing=null;
   try { Object.assign(draft, JSON.parse(localStorage.getItem(draftKey) || "{}")); } catch {}
   for (const key of ["name", "brief", "style", "target", "ratio", "quality"]) {
     if (draft[key] != null) form.elements[key].value = draft[key];
@@ -15,6 +18,7 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
 
   function changed() {
     delete draft.requestId;
+    delete draft.submittedCast;
     delete draft.job;
     save();
   }
@@ -42,8 +46,8 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
     $("#quick-count").textContent = `已选 ${draft.assetIds.length} / 10 张`;
     $("#quick-start-label").textContent = draft.job ? "打开本次制作" : "一键生成完整视频";
     $('[data-do="quick-again"]').hidden = !draft.job;
-    $('[data-do="quick-start"]').disabled = busy || !draft.assetIds.length;
-    form.querySelectorAll("input,textarea,select").forEach(el => {el.disabled = busy;});
+    $('[data-do="quick-start"]').disabled = busy || !!refreshing || !draft.assetIds.length;
+    form.querySelectorAll("input,textarea,select,#quick-cast button").forEach(el => {el.disabled = busy;});
     $("#quick-view").querySelectorAll('[data-do]:not([data-do="quick-start"]),input[type=file]').forEach(el => {el.disabled = busy;});
   }
 
@@ -57,16 +61,27 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
         <div class="quick-tiles">${cards}<button class="quick-upload" type="button" data-do="quick-upload" data-type="${type}"><b>＋</b>上传${label}图片</button></div>
         <input hidden type="file" id="quick-file-${type}" data-type="${type}" multiple accept="image/jpeg,image/png,image/webp"></section>`;
     }).join("");
+    const characters=draft.assetIds.map(id=>images.find(a=>a.id===id)).filter(a=>a?.category==="character");
+    readCast=mountCasting($("#quick-cast"),{characters,profiles,system:cfg().speechVoices,esc,saved:draft.cast||[],
+      hasUploadKey:cfg().hasUploadKey,onChange:(_selected,overrides)=>{draft.cast=overrides;changed();controls();}});
     controls();
   }
 
-  async function refresh() {
+  function refresh(){
+    if(!refreshing){
+      refreshing=loadMaterials().finally(()=>{refreshing=null;controls()});
+      controls();
+    }
+    return refreshing;
+  }
+
+  async function loadMaterials() {
     const previous = draft.job;
     if (previous) {
       try { checkJobs(previous.project, await api("/api/projects/"+previous.project+"/jobs"), previous.id); }
       catch (error) { if (error.status===404) forgetJob(previous.id); else throw error; }
     }
-    images = await api("/api/assets");
+    [images,profiles] = await Promise.all([api("/api/assets"),api("/api/voice-profiles")]);
     const visible = new Set(images.filter(a=>!a.archived).map(a=>a.id));
     const valid = draft.assetIds.filter(id=>visible.has(id));
     if (valid.length !== draft.assetIds.length && !draft.job) {
@@ -107,15 +122,18 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
 
   async function start() {
     if (busy) return;
+    if(refreshing)await refreshing;
     if (draft.job) {await openJob(draft.job);return;}
     if (!form.reportValidity() || !draft.assetIds.length) return;
     const values = Object.fromEntries(new FormData(form));
+    const cast=draft.requestId?(draft.submittedCast||[]):readCast();
+    draft.submittedCast=cast;
     draft.requestId ||= crypto.randomUUID().replaceAll("-","");
     save();
     busy = true; controls();
     try {
       const job = await api("/api/quick-films", "POST", {...values,requestId:draft.requestId,assetIds:draft.assetIds,
-        target:Number(values.target),captions:form.elements.captions.checked});
+        target:Number(values.target),captions:form.elements.captions.checked,...(cast.length?{cast}:{})});
       draft.job = job; save();
       await openJob(job);
     } catch (e) {
@@ -146,7 +164,9 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, open
   }
 
   form.addEventListener("input", e => {
-    const input=e.target; draft[input.name]=input.type==="checkbox" ? input.checked : input.value; changed(); controls();
+    const input=e.target;
+    if(!input.name||input.closest("#quick-cast"))return;
+    draft[input.name]=input.type==="checkbox" ? input.checked : input.value; changed(); controls();
   });
   $("#quick-groups").addEventListener("change", e => {
     if (e.target.type==="file") upload(e.target.dataset.type,[...e.target.files]).catch(fail);
