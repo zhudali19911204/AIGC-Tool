@@ -175,6 +175,7 @@ def sample():
 
 class Store:
     def __init__(self, root, resources):
+        from .video_library import settle_removals
         self.root, self.resources = Path(root).resolve(), Path(resources).resolve()
         for part in ("media", "runs", "exports"):
             (self.root / part).mkdir(parents=True, exist_ok=True)
@@ -194,6 +195,8 @@ class Store:
             if "sample" not in {r["name"] for r in con.execute("PRAGMA table_info(voice_profiles)")}:
                 con.execute("ALTER TABLE voice_profiles ADD COLUMN sample BLOB")
             con.execute("CREATE TABLE IF NOT EXISTS retained_exports (id TEXT PRIMARY KEY, project TEXT NOT NULL)")
+            con.execute("CREATE TABLE IF NOT EXISTS video_marks (video TEXT PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0)")
+            settle_removals(con, self.root)
             # Keep ownership even when a task is deleted so only our uploaded copies are reclaimed.
             con.execute("""CREATE TABLE IF NOT EXISTS reference_uploads (
                 file_id TEXT PRIMARY KEY, job TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
@@ -214,6 +217,8 @@ class Store:
                 con.execute("ALTER TABLE jobs ADD COLUMN voice_cast TEXT")
             if "segment_shots" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN segment_shots TEXT")
+            if "video_inputs" not in columns:
+                con.execute("ALTER TABLE jobs ADD COLUMN video_inputs TEXT")
             history.link_older_boards(con, self.root)
             if first_workspace:
                 self.put(con, sample())
@@ -364,8 +369,11 @@ class Store:
             return [dict(r) for r in con.execute("SELECT * FROM jobs WHERE project=? ORDER BY created DESC, rowid DESC", (pid,))]
 
     def history(self):
+        from .video_library import mark_deleted
         with self.db() as con:
-            return history.list_entries(con, self.root)
+            entries = history.list_entries(con, self.root)
+            mark_deleted(con, entries)
+            return entries
 
     def archived_job(self, jid):
         with self.db() as con:
@@ -389,7 +397,7 @@ class Store:
             raise Problem("已有同一音轨的生成任务，请在「任务与导出」查看或继续原任务。", 409)
 
     def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None, export_mix=None,
-                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None):
+                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None, video_inputs=None):
         jid = uid()
         with self.db(write=True) as con:
             project = self.get(con, pid, expected)
@@ -417,10 +425,11 @@ class Store:
                 if narration_source is not None:
                     project["narrationSource"] = narration_source
                 self.put(con, project)
-            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets,voice_cast,segment_shots) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets,voice_cast,segment_shots,video_inputs) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind in ("export", "music") else None,
                          json.dumps(brief_assets) if brief_assets else None, json.dumps(voice_cast) if voice_cast else None,
-                         json.dumps(segment_shots) if segment_shots else None))
+                         json.dumps(segment_shots) if segment_shots else None,
+                         json.dumps(video_inputs) if video_inputs is not None else None))
             if prepared is not None:
                 prepared.rename(self.root / "runs" / jid)
         return jid

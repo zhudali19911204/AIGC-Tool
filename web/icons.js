@@ -1,4 +1,5 @@
 const paths = {
+  star:'<path d="m12 3 2.8 5.7 6.3.9-4.6 4.4 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.6l6.2-.9z"/>',
   clap:'<path d="m3 9 17-5-1-3L2 6zM4 10h16v10H4zM6 5l3 2m3-4 3 2m-6 9 4 2-4 2z"/>',
   plus:'<path d="M12 5v14M5 12h14"/>',
   board:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M11 10v10"/>',

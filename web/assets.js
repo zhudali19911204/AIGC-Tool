@@ -90,9 +90,13 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
 
   function shotPanel(s) {
     const attached = linked(s);
+    const uploaded = s.reference ? `<div class="linked-asset"><img src="${url(s.reference)}" alt="镜头参考图"><span><small>图1 · 本地上传</small>镜头参考图</span>
+      <button type="button" class="text-btn" data-do="clear-ref" aria-label="移除镜头参考图">移除</button></div>` : "";
     const rows = attached.map((a,i)=>`<div class="linked-asset">${imageTag(a)}<span><small>图${i+1+(s.reference?1:0)} · ${label(a)}</small>${esc(a.name)}</span>
       <button class="text-btn" data-do="asset-unlink" data-id="${a.id}" aria-label="移除${esc(a.name)}">移除</button></div>`).join("");
-    return `<div class="field-title"><span>分镜资产图</span><button class="text-btn" data-do="asset-pick">选择资产图</button></div>${rows||'<div class="secondary">可同时引用人物、场景和道具。</div>'}`;
+    return `<section class="shot-references" aria-label="本镜参考图"><div class="field-title"><span>本镜参考图</span>
+      <div class="reference-actions"><button type="button" class="text-btn" data-do="ref">${s.reference?"更换图片":"上传图片"}</button>
+      <button type="button" class="text-btn" data-do="asset-pick">选择资产图</button></div></div>${uploaded}${rows}</section>`;
   }
 
   function setBriefAssets(form,ids) {

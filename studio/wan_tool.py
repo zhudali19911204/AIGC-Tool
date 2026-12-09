@@ -95,7 +95,7 @@ def prompt_name_issue(prompt, characters, asset_ids=None, label="本镜"):
 
 def voice_prompt(request):
     cast = request.get("voiceCast") or []
-    if cast and request.get("matchFrames"):
+    if cast and request.get("matchFrames") and request.get("kind") != "video":
         raise ValueError("参考音色须使用普通视频生成模式。")
     voices = list(dict.fromkeys(r["voice"] for r in cast))
     if len(voices) > 5:
@@ -106,7 +106,11 @@ def voice_prompt(request):
     for role in cast:
         image = ""
         if role.get("image"):
-            ref = f"素材 #{role['image']}" if request.get("assetSheets") else f"图{role['image']}"
+            number = role["image"]
+            if request.get("matchFrames") and not request.get("assetSheets"):
+                slots = 10 - sum(bool(frame) for frame in request["frameNeighbors"].values())
+                number = min(number, slots)
+            ref = f"素材 #{number}" if request.get("assetSheets") else f"图{number}"
             image = f"（{ref}中的人物）"
         lines.append(f"「{role['speaker']}」{image}说话时，音色参考音频{voices.index(role['voice']) + 1}。")
     if len(cast) == 1:
@@ -176,15 +180,19 @@ def sheet_images(folder, request, slots):
 
 def matched_images(folder, request):
     neighbors = request.get("frameNeighbors", {})
-    if not neighbors.get("previous"):
-        raise ValueError("衔接模式需要上一镜的尾帧。")
-    anchors = [("previous-frame.jpg", "first_frame", "前镜尾帧", "起始的构图、姿态与运动方向")]
+    anchors = []
+    if neighbors.get("previous"):
+        anchors.append(("previous-frame.jpg", "first_frame", "前镜尾帧", "起始的构图、姿态与运动方向"))
     if neighbors.get("next"):
         anchors.append(("next-frame.jpg", "last_frame", "后镜首帧", "结束时的构图与动作落点"))
+    if not anchors:
+        raise ValueError("衔接模式需要选择前镜尾帧或后镜首帧。")
     refs, labels = request.get("refs", []), request.get("referenceLabels", [])
     if len(refs) != len(labels) or (len(refs) > 10 and not request.get("packReferences")):
         raise ValueError("本镜参考图和名称不匹配或超过 10 张，请重新选择。")
-    if not refs:
+    # A fixed ending alone is unsupported. Assets, voice samples or a lone ending
+    # use reference images; a fixed first frame or a fixed pair can be sent alone.
+    if not refs and not request.get("voiceCast") and neighbors.get("previous"):
         return [image_media(folder, [name], kind) for name, kind, _, _ in anchors], ""
     slots = 10 - len(anchors)
     packed = len(refs) > 10
@@ -199,8 +207,9 @@ def matched_images(folder, request):
                 guide.append(f"图{i+1}对应{labels[i]}。")
             else:
                 guide.append(f"图{i+1}从左到右分别为{'、'.join(labels[i:end])}，每格是一项独立素材。")
-    guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局，按道具图保持物件的外形与材质。" +
-                 ("片段内按分镜时间码切镜。" if request.get("kind") == "segment" else "成片使用单一连续画面。"))
+    if refs:
+        guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局，按道具图保持物件的外形与材质。" +
+                     ("片段内按分镜时间码切镜。" if request.get("kind") == "segment" else "成片使用单一连续画面。"))
     for name, _, role, purpose in anchors:
         media.append(image_media(folder, [name]))
         source = f"输入的第{len(media)}张图片" if packed else f"图{len(media)}"
@@ -210,6 +219,14 @@ def matched_images(folder, request):
 
 def payload(folder, request, links=None):
     src = {"prompt": request["prompt"]}
+    if request.get("kind") == "video":
+        if request.get("shotNotes"):
+            src["prompt"] += "\n本次分镜微调要求：" + request["shotNotes"]
+        line = request.get("shot", {}).get("line")
+        if line and not request.get("voiceLines") and line not in src["prompt"]:
+            src["prompt"] += "\n本镜台词或旁白：" + line
+        if request.get("timelineDuration") == 1:
+            src["prompt"] += "\n本镜按完整 2 秒拍摄一个动作，从起始姿态自然推进到结束姿态，本机会加速回填为 1 秒。"
     if request.get("recording") or (folder / "reference-sources.json").is_file():
         raise ValueError("旧版录音视频任务已停用。请在镜头详情生成台词配音。")
     if "referenceSelection" in request:

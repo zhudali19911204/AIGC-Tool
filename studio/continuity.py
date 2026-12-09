@@ -118,20 +118,29 @@ def adjacent_versions(project, sid):
     return neighbors
 
 
-def check_frame_choice(neighbors, choice):
-    if not isinstance(choice, dict) or not isinstance(choice.get("previous"), dict):
-        raise Problem("请先在上一镜选用一个视频版本。")
-    expected = {side: {k: source[k] for k in ("shot", "take")} if source else None
-                for side, source in neighbors.items()}
-    if choice != expected or not neighbors["previous"]:
+def check_frame_choice(neighbors, choice, *, optional_sides=False):
+    if not isinstance(choice, dict) or set(choice) != {"previous", "next"}:
+        raise Problem("请核对前镜尾帧和后镜首帧的选择。")
+    selected = {}
+    for side, wanted in choice.items():
+        if wanted is None:
+            continue
+        source = neighbors[side]
+        if not source or wanted != {k: source[k] for k in ("shot", "take")}:
+            raise Problem("相邻镜头或选用版本已变更，请重新核对衔接画面。", 409)
+        selected[side] = source
+    if not optional_sides and ("previous" not in selected or bool(neighbors["next"]) != ("next" in selected)):
         raise Problem("相邻镜头或选用版本已变更，请重新核对衔接画面。", 409)
+    return selected
 
 
 def matching_take_is_current(project, shot, spec):
-    if shot["selected"] != spec["targetTake"] or any(project[k] != spec[k] for k in ("ratio", "quality")):
+    if shot["selected"] != spec["targetTake"] or any(project[k] != spec[k] for k in ("ratio", "quality", "style") if k in spec):
         return False
     if any(shot[k] != spec["shot"][k] for k in ("visual", "camera", "line", "duration", "prompt")):
         return False
+    if not spec.get("matchFrames"):
+        return True
     current = adjacent_versions(project, shot["id"])
     for side, source in spec["frameNeighbors"].items():
         keys = ("shot", "take", "duration") if side == "previous" else ("shot", "take")

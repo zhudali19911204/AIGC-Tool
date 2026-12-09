@@ -188,7 +188,7 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["frameLayout"] = "画面表之后，依次附上清单中已有的 previous（前镜尾帧）和 next（后镜首帧）。"
         if data.get("matchFrames") and names:
             context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。按资产名称写明人物、地点及使用的道具，由工作台按最终提交顺序补充图号。"
-    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript"):
+    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript", "shotNotes", "timelineDuration"):
         if key in data:
             context[key] = data[key]
     if data.get("kind") == "segment":

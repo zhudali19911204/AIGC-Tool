@@ -10,7 +10,8 @@ from .wan_tool import prompt_name_issue
 FIELDS = {"both": ("visual", "camera", "prompt"), "shot": ("visual", "camera"), "prompt": ("prompt",)}
 LABELS = {"visual": "画面描述", "camera": "景别与运镜", "prompt": "万相生成提示词"}
 
-COMMAND = """你是分镜导演。根据本次消息里的现有分镜和原提示词做针对性修订，优先落实 optimization.notes。
+COMMAND = """你是分镜导演。在 optimization.fields 指定的范围内，已有内容按本次要求优化，空白字段依据本镜文字和参考图编写，优先落实 optimization.notes。
+先逐张观察本镜上传的参考图及所选资产图。仅编写提示词时，将用户的画面描述、运镜和台词转化为完整的万相指令。
 保留用户的事件、人物身份、原台词、镜头时长和创作意图。明确主体、动作起止、运动方向与机位，安排时长内可拍出的变化。
 结合剧本、风格和全部已选资产图，用资产原名称呼人物、地点和道具。按图保持人物外貌、场景布局及道具的形状与材质。previousShots 是前镜，versionReferences 是用户勾选的本镜历史版本。
 画面表中每行的 SHOT / V 对应镜号和版本，从左至右是开头、中段、结尾。结合各版提示词和实际呈现，保留用户指定的构图或动作，

@@ -38,11 +38,11 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, video_library, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
-from studio.store import (Problem, Store, edit_brief, edit_shot, new_project, new_shot,
+from studio.store import (Problem, Store, active_take, edit_brief, edit_shot, new_project, new_shot,
                           shot_by_id, string, uid)
 
 
@@ -102,6 +102,48 @@ def create_app(data_dir):
         if not path.is_file():
             raise Problem("找不到该素材文件。", 404)
         return send_file(path, conditional=True, as_attachment=request.args.get("download") == "1")
+
+    @app.get("/api/videos")
+    def videos():
+        with store.db() as con:
+            con.execute("BEGIN")
+            return jsonify(video_library.catalog(store, con))
+
+    @app.get("/api/videos/<key>/file")
+    def library_file(key):
+        path = video_library.existing(store.root,key)
+        response = send_file(path, conditional=True)
+        # Let the library's download link suggest a project/shot name instead of the storage UUID.
+        response.headers.pop("Content-Disposition", None)
+        return response
+
+    @app.get("/api/videos/<key>/poster")
+    def library_poster(key):
+        return send_file(video_library.poster(store,key), conditional=True)
+
+    @app.put("/api/videos/<key>/favorite")
+    def favorite_video(key):
+        value = body().get("favorite")
+        video_library.favorite(store,key,value)
+        return jsonify(favorite=value)
+
+    @app.post("/api/videos/deletion", defaults={"key": None})
+    @app.get("/api/videos/<key>/deletion")
+    def video_deletion(key):
+        keys = video_library.selection_ids([key] if key else body().get("ids"))
+        with store.db() as con:
+            con.execute("BEGIN")
+            plan, _ = video_library.deletion_plan(store, con, keys)
+        if key:
+            return jsonify(**plan["videos"][0], stamp=plan["stamp"])
+        return jsonify(plan)
+
+    @app.delete("/api/videos", defaults={"key": None})
+    @app.delete("/api/videos/<key>")
+    def delete_video(key):
+        data = body()
+        keys = video_library.selection_ids([key] if key else data.get("ids"))
+        return jsonify(video_library.remove_videos(store, keys, data.get("stamp")))
 
     def config():
         return {"hasKey": bool(agent.key()), "hasMusicKey": bool(agent.music_key()), "hasUploadKey": bool(agent.upload_key()),
@@ -396,7 +438,7 @@ def create_app(data_dir):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
-                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"))
+                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -406,6 +448,8 @@ def create_app(data_dir):
             agent.sync(j)
         agent.cleanup_reference_files()
         rows = store.jobs(pid)
+        with store.db() as con:
+            video_library.mark_deleted(con, rows)
         for job in rows:
             if job["kind"] == "autocut":
                 job["result"] = None  # The editor fetches the complete timeline when opened.
@@ -574,7 +618,8 @@ def create_app(data_dir):
             remember_mix = "audioMix" in d and "editJob" not in d
             jid = store.add_job(pid, None, "export", "正在准备分镜合成" if versions else "正在准备本地导出",
                                 expected=p["revision"], export_mix=levels if remember_mix else None,
-                                narration_source=d.get("narrationSource") if remember_mix else None)
+                                narration_source=d.get("narrationSource") if remember_mix else None,
+                                video_inputs=list(dict.fromkeys(v["file"] for s in p["shots"] if (v := active_take(s)))))
             threading.Thread(target=export.render,
                              args=(store, p, jid, mode, bool(d.get("captions"))),
                              kwargs={"scratch": scratch, "versions": versions, "levels": levels}, daemon=True).start()
@@ -591,7 +636,10 @@ def create_app(data_dir):
         if filename not in ("film.mp4", "subtitles.srt"):
             raise Problem("该导出文件尚未就绪。", 404)
         project = store.export_project(jid)
-        return send_file(store.root / "exports" / jid / filename, as_attachment=request.args.get("preview") != "1",
+        path = store.root / "exports" / jid / filename
+        if not path.is_file():
+            raise Problem("找不到该导出文件。", 404)
+        return send_file(path, as_attachment=request.args.get("preview") != "1",
                          download_name=project["name"] + Path(filename).suffix)
 
     @app.post("/api/exports/<jid>/reveal")

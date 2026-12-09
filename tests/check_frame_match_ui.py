@@ -63,7 +63,7 @@ def main():
                 if js(expr):
                     return
                 time.sleep(.06)
-            state = js("""JSON.stringify({open:document.querySelector('dialog')?.open,title:document.querySelector('dialog h2')?.textContent,
+            state = js("""JSON.stringify({open:document.querySelector('dialog')?.open,title:document.querySelector('dialog h2')?.textContent,toast:document.querySelector('#toast')?.textContent,
                 error:document.querySelector('.modal-error')?.textContent,status:document.querySelector('[data-frame-status]')?.textContent,
                 images:Array.from(document.querySelectorAll('dialog img'),i=>[i.alt,i.complete,i.naturalWidth]),
                 video:Array.from(document.querySelectorAll('dialog video'),v=>[v.currentSrc,v.readyState,v.networkState,v.error?.message])})""")
@@ -74,6 +74,26 @@ def main():
             wait(f"{node}?.getClientRects().length && !{node}.disabled && !{node}.dataset.busy")
             js(node + ".click()")
 
+        def check_inspector_scroll():
+            layout = js("""(() => {
+                const panel = document.querySelector('#inspector');
+                const left = document.querySelector('.timeline');
+                const right = document.querySelector('.inspector');
+                const page = document.scrollingElement;
+                const bottom = el => el.getBoundingClientRect().bottom;
+                const leftBottom = bottom(left), rightBottom = bottom(right);
+                panel.scrollTop = panel.scrollHeight;
+                const result = {
+                    aligned: Math.abs(leftBottom - rightBottom) <= 1 && rightBottom <= innerHeight,
+                    pageFits: page.scrollHeight === page.clientHeight && page.scrollWidth === page.clientWidth,
+                    scrolled: panel.scrollTop > 0 && window.scrollY === 0 && bottom(left) === leftBottom,
+                    reachable: bottom(panel.querySelector('[data-do=generate]')) <= bottom(panel)
+                };
+                panel.scrollTop = 0;
+                return result;
+            })()""")
+            assert all(layout.values()), layout
+
         def check_optimization():
             def set_versions(p):
                 p["shots"][1].update(takes=[take,later], selected=later["id"], visual="原画面",
@@ -83,13 +103,17 @@ def main():
             wait(f"document.querySelector('.shot-card.selected')?.dataset.id==='{before['id']}'")
             click(f'.shot-card[data-id="{middle["id"]}"]')
             wait(f"document.querySelector('.shot-card.selected')?.dataset.id==='{middle['id']}'")
-            click('[data-do=optimize-shot]')
-            wait("document.querySelectorAll('dialog[open] [name=opt-take]').length===2")
-            assert js("document.querySelector('dialog [name=opt-take]:checked').value") == later["id"]
-            click('dialog [data-do=close]')
-            click('[data-do=tab][data-tab=prompt]')
+            assert js("Array.from(document.querySelectorAll('#inspector .tabs button'),b=>b.textContent)") == ["镜头与提示词","版本 2"]
+            assert js("Array.from(document.querySelectorAll('#inspector [data-field]'),f=>f.dataset.field).sort()") == ["camera","duration","line","prompt","title","visual"]
+            assert js("document.querySelectorAll('#inspector [data-do=optimize-shot]').length") == 1
+            assert js("Array.from(document.querySelectorAll('#inspector img'),i=>i.alt)") == ["大力","女主柳如烟","公司停车场"]
+            click('[data-do=tab][data-tab=takes]')
+            wait("document.querySelectorAll('#inspector .take-row').length===2")
+            click('[data-do=tab][data-tab=shot]')
             click('[data-do=optimize-shot]')
             wait("!!document.querySelector('dialog[open] [name=opt-notes]')")
+            assert js("document.querySelector('dialog [name=opt-scope]').value") == "both"
+            assert js("document.querySelector('dialog [name=opt-take]:checked').value") == later["id"]
             assert js("document.querySelectorAll('dialog .prompt-refs img').length") == 3
             click(f'dialog [name=opt-take][value="{take["id"]}"]')
             js("document.querySelector('[name=opt-notes]').value='结合两个版本保留运镜'")
@@ -116,9 +140,95 @@ def main():
             assert all(result[k] == v for k,v in changes.items())
             assert result["selected"] == later["id"] and result["line"] == "请进。"
 
+            # Autosave both edits before switching views, then fill only the empty prompt.
+            js("""(() => {
+                for (const [field,text] of [['visual','大力向女主柳如烟挥手。'],['prompt','']]) {
+                    const input=document.querySelector('#inspector [data-field='+field+']');
+                    input.value=text; input.dispatchEvent(new Event('input',{bubbles:true}));
+                }
+            })()""")
+            click('[data-do=tab][data-tab=takes]')
+            click('[data-do=tab][data-tab=shot]')
+            click('[data-do=optimize-shot]')
+            wait("document.querySelector('dialog[open] [name=opt-scope]')?.value==='prompt'")
+            click('dialog [data-do=launch]')
+            wait("!document.querySelector('#chat-view').hidden")
+            second = next(j for j in store.jobs(pid) if j["kind"]=="optimize" and j["id"]!=job["id"])
+            folder = store.root / "runs" / second["id"]
+            meta = json.loads((folder/"input.json").read_text("utf8"))
+            assert meta["optimization"]["fields"] == ["prompt"]
+            assert meta["shot"]["prompt"] == "" and meta["shot"]["visual"] == "大力向女主柳如烟挥手。"
+            prompt = "公司停车场里，大力向女主柳如烟挥手，镜头缓缓推近。"
+            wan_tool.atomic_json(folder/"result.json", {"contextId":meta["contextId"], "changes":{"prompt":prompt}})
+            click(f'#chat-result [data-do=review][data-id="{second["id"]}"]')
+            wait("document.querySelectorAll('dialog[open] .optimization-pair').length===1")
+            assert store.read(pid)["shots"][1]["prompt"] == ""
+            click('dialog [data-do=adopt]')
+            wait(f"document.querySelector('#inspector [data-field=prompt]')?.value==={json.dumps(prompt)}")
+            assert js("document.querySelector('.shot-card.selected').dataset.id")==middle["id"]
+            assert js("document.querySelector('#inspector [data-field=visual]').value")==meta["shot"]["visual"]
+            assert store.read(pid)["shots"][1]["selected"] == later["id"]
+
+            # Previously created prompt-only jobs still open their own shot on adoption.
+            old_id = agent.create(pid, "prompt", middle["id"])
+            old_run = store.root/"runs"/old_id
+            old = json.loads((old_run/"input.json").read_text("utf8"))
+            old_text = "在公司停车场，大力推门迎接女主柳如烟。"
+            wan_tool.atomic_json(old_run/"result.json", {"contextId":old["contextId"], "prompt":old_text})
+            click(f'.shot-card[data-id="{before["id"]}"]')
+            click('#nav [data-page=jobs]')
+            click(f'[data-job="{old_id}"] [data-do=review]')
+            click('dialog [data-do=adopt]')
+            wait(f"document.querySelector('#inspector [data-field=prompt]')?.value==={json.dumps(old_text)}")
+            assert js("document.querySelector('.shot-card.selected').dataset.id")==middle["id"]
+
+        def check_single_shot():
+            def prepare(p):
+                position = next(i for i,s in enumerate(p["shots"]) if s["id"]==middle["id"])
+                p["shots"][position]["duration"] = 1
+                p["shots"][position-1].update(takes=[take],selected=take["id"])
+                p["shots"][position+1].update(takes=[take,later],selected=take["id"])
+                assert p["shots"][position+1]["id"]==inside["id"]
+            store.update(pid,prepare)
+            click(f'#projects [data-do=project][data-id="{pid}"]')
+            wait(f"document.querySelector('.shot-card.selected')?.dataset.id==='{before['id']}'")
+            click('[data-do=generate-shot]')
+            wait("document.querySelector('dialog[open] [data-side=previous]')?.disabled")
+            click('dialog [data-do=close]')
+            click(f'.shot-card[data-id="{middle["id"]}"]')
+            wait(f"document.querySelector('[data-do=generate-shot]')?.dataset.id==='{middle['id']}'")
+            assert js("document.querySelector('[data-do=generate-shot]').getBoundingClientRect().bottom <= document.querySelector('[data-do=generate]').getBoundingClientRect().top")
+            click('[data-do=generate-shot]')
+            wait("document.querySelector('dialog[open] [data-do=launch]')?.dataset.kind==='video'")
+            assert "加速回填为 1 秒" in js("document.querySelector('dialog .modal-copy').textContent")
+            assert js("document.querySelectorAll('#shot-frame-options input:checked').length")==0
+            assert js("Array.from(document.querySelectorAll('dialog .prompt-refs img'),i=>i.alt)")==["人物 · 大力","人物 · 女主柳如烟","场景 · 公司停车场"]
+            js("document.querySelector('#shot-notes').value='保持低机位，动作放轻。'")
+            click('#shot-frame-options [data-side=previous]')
+            click('#shot-frame-options [data-side=next]')
+            wait("Array.from(document.querySelectorAll('#shot-frame-options img'),im=>im.naturalWidth>0).every(Boolean)")
+            assert js("document.querySelector('#shot-frame-options [data-frame-side=next]').src").find("shot="+inside["id"])>=0
+            click('#shot-frame-options [data-side=previous]')
+            store.update(pid,lambda p:next(s for s in p["shots"] if s["id"]==inside["id"]).update(selected=later["id"]))
+            click('dialog [data-do=launch]')
+            wait("!!document.querySelector('dialog[open] .modal-error')?.textContent")
+            assert not js("document.querySelector('#shot-frame-options [data-side=next]').checked")
+            assert js("document.querySelector('#shot-notes').value")=="保持低机位，动作放轻。"
+            click('#shot-frame-options [data-side=next]')
+            click('dialog [data-do=launch]')
+            wait("!document.querySelector('#chat-view').hidden")
+            jobs = [j for j in store.jobs(pid) if j["kind"]=="video"]
+            assert len(jobs)==1 and jobs[0]["shot"]==middle["id"]
+            folder=store.root/"runs"/jobs[0]["id"]
+            spec=json.loads((folder/"input.json").read_text("utf8"))
+            assert set(spec["frameNeighbors"])=={"next"} and spec["frameNeighbors"]["next"]["take"]==later["id"]
+            assert spec["shotNotes"]=="保持低机位，动作放轻。" and spec["timelineDuration"]==1
+            assert len(wan_tool.payload(folder,spec)["input"]["media"])==4
+
         def check():
             try:
                 wait("document.querySelectorAll('.shot-card').length === 4")
+                check_inspector_scroll()
                 assert js("document.querySelectorAll('.segment-group').length") == 3
                 assert not js("!!document.querySelector('[data-do=generate-matched]')")
                 click(f'.shot-card[data-id="{after["id"]}"]')
@@ -241,6 +351,8 @@ def main():
                 click('[data-do=generate]')
                 wait("document.querySelectorAll('dialog[open] .prompt-refs img').length===12")
                 assert "仅发起一次万相生成" in js("document.querySelector('dialog .modal-copy').textContent")
+                click('dialog [data-do=close]')
+                check_single_shot()
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
@@ -255,7 +367,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: grouped generation, cross-segment frames, optimization, original playback, script planning and AI segment insertion")
+        print("PASS: grouped generation, single-shot retakes and optional frames, optimization, playback, planning and insertion")
 
 
 if __name__ == "__main__":

@@ -219,11 +219,105 @@ class ContinuityTests(unittest.TestCase):
             self.assertGreater(min(frame.getpixel((frame.width//2, frame.height//2))), 230)
         with self.assertRaisesRegex(Problem, "相邻镜头"):
             self.job("video", self.c, match_frames=choice)
-        with self.assertRaisesRegex(Problem, "参考音色"):
+        with self.assertRaisesRegex(Problem, "音色尚不可用"):
             self.job("video", self.b, match_frames=choice, cast=[{"speaker":"人物"}])
         self.store.update(self.pid, lambda p:p["shots"][0].update(selected=p["shots"][0]["takes"][0]["id"]))
         with self.assertRaisesRegex(Problem, "选用版本已变更"):
             self.job("video", self.b, match_frames=choice)
+
+    def test_single_shot_each_frame_is_optional_and_keeps_its_assets(self):
+        following = {**self.take, "id":uid()}
+        self.c.update(takes=[following], selected=following["id"])
+        self.b.update(visual="飞船贴近地面。", camera="低机位", prompt="轮组触地。", line="准备着陆。")
+        files = self.attach(self.b, [("飞船","prop","silver"),("月球","scene","gray")])
+        sources = {"previous":{"shot":self.a["id"], "take":self.take["id"]},
+                   "next":{"shot":self.c["id"], "take":following["id"]}}
+        note = "扬尘少一些，保持低机位。"
+        for sides in ((), ("previous",), ("next",), ("previous","next")):
+            with self.subTest(sides=sides):
+                choices = {k:v if k in sides else None for k,v in sources.items()}
+                _, folder = self.job("video", self.b, match_frames=choices, shot_notes=note)
+                spec = json.loads((folder/"input.json").read_text("utf8"))
+                self.assertEqual(set(spec.get("frameNeighbors",{})), set(sides))
+                self.assertEqual(bool(spec.get("matchFrames")), bool(sides))
+                self.assertEqual(spec["shot"]["prompt"], self.b["prompt"])
+                self.assertIn(self.b["visual"], spec["prompt"])
+                self.assertIn(self.b["camera"], spec["prompt"])
+                context = json.loads(prompt_attachments(folder,True)[0]["resource"]["text"])
+                self.assertEqual(context["shotNotes"], note)
+                for side in sources:
+                    self.assertEqual((folder/f"{side}-frame.jpg").exists(), side in sides)
+                wan_tool.atomic_json(folder/"continuity-prompt.json", {"contextId":spec["contextId"], "prompt":"飞船在月球缓缓降落。"})
+                with patch.object(wan_tool,"remote",return_value={"output":{"task_id":"local-fixture"}}) as remote:
+                    wan_tool.submit_once(folder, "local-test", spec)
+                    sent = remote.call_args.args[2]["input"]
+                self.assertIn(note, sent["prompt"])
+                self.assertIn(self.b["line"], sent["prompt"])
+                self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"]*(len(files)+len(sides)))
+                expected = [file.read_bytes() for file in files]+[(folder/f"{side}-frame.jpg").read_bytes() for side in sides]
+                self.assertEqual([base64.b64decode(m["url"].split(",")[1]) for m in sent["media"]], expected)
+        # A first shot can use only the next shot, even without any asset image.
+        self.store.update(self.pid, lambda p:p["shots"][0].update(reference=None))
+        self.store.update(self.pid, lambda p:p["shots"][1].update(takes=[following],selected=following["id"]))
+        next_only = {"previous":None, "next":{"shot":self.b["id"], "take":following["id"]}}
+        _, folder = self.job("video", self.a, match_frames=next_only, shot_notes=note)
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        sent = wan_tool.payload(folder,spec)["input"]
+        self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"])
+        self.assertIn("图1为后镜首帧", sent["prompt"])
+        session = Conversation(folder, Mock(stdin=StringIO()), "", None, False, shot_prompt=True)
+        session.can_send_images, session.phase = True, "idle"
+        session.send("/studio-task")
+        self.assertIn("生成当前分镜", session.messages[-1]["text"])
+        self.assertIn("后镜首帧（镜头 02 · V1）", session.messages[-1]["text"])
+        self.assertNotIn("前镜尾帧", session.messages[-1]["text"])
+        self.assertIn(note, session.messages[-1]["text"])
+        # A voice sample can accompany a cut frame in reference-image mode.
+        prev_only = {"previous":sources["previous"], "next":None}
+        _, folder = self.job("video", self.b, match_frames=prev_only, cast=[{"speaker":"旁白","voice":"longanlufeng"}])
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        sent = wan_tool.payload(folder,spec,["https://fixture.invalid/sample.wav"])["input"]
+        self.assertEqual([m["type"] for m in sent["media"]], ["reference_image"]*3+["reference_audio"])
+
+    def test_one_second_retake_in_a_segment_preserves_endpoints_audio_and_other_shots(self):
+        alt = {**self.take, "id":uid()}
+        self.a["segment"] = self.b["segment"] = self.c["segment"] = 1
+        self.b.update(duration=1, takes=[alt], selected=alt["id"], prompt="飞船落地", line="到。")
+        self.c.update(takes=[self.take,alt], selected=self.take["id"])
+        with self.store.db(write=True) as db:
+            self.store.put(db, self.p)
+        choice = {"previous":{"shot":self.a["id"], "take":self.take["id"]}, "next":None}
+        jid, folder = self.job("video", self.b, match_frames=choice)
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        self.assertEqual((spec["duration"],spec["timelineDuration"],spec["shot"]["duration"]), (2,1,1))
+        self.assertNotIn("plannedShots", spec)
+        self.store.update(self.pid,lambda p:p["shots"][2].update(selected=alt["id"]))
+        before = self.store.read(self.pid)
+        video = ("color=black:s=96x64:r=24:d=2,drawbox=w=iw:h=ih:t=fill:c=red:enable='eq(n,0)',"
+                 "drawbox=w=iw:h=ih:t=fill:c=blue:enable='eq(n,47)'")
+        export.command([export.ffmpeg(), "-nostdin", "-loglevel","error","-f","lavfi","-i",video,
+                        "-f","lavfi","-i","sine=frequency=440:duration=2","-c:v","libx264","-c:a","aac",str(folder/"video.mp4")])
+        wan_tool.atomic_json(folder/"result.json", {"task_id":"local-fixture"})
+        self.agent.sync(self.store.job(jid))
+        self.agent.sync(self.store.job(jid))
+        after = self.store.read(self.pid)
+        self.assertEqual(self.store.job(jid)["status"], "done")
+        self.assertEqual(after["segments"], before["segments"])
+        self.assertEqual(after["shots"][:1]+after["shots"][2:], before["shots"][:1]+before["shots"][2:])
+        shot = after["shots"][1]
+        self.assertEqual(shot["duration"], 1)
+        self.assertEqual(shot["selected"], jid)
+        self.assertEqual(shot["takes"][:-1], [alt])
+        take = shot["takes"][-1]
+        self.assertEqual(set(take["frameMatch"]), {"previous"})
+        path = self.store.asset(take["file"])
+        export.check_audio_file(path)
+        frames = export.command([export.ffmpeg(), "-loglevel","error","-i",str(path),"-map","0:v:0","-f","framemd5","-"]).stdout
+        self.assertEqual(len([s for s in frames.splitlines() if s.startswith("0,")]), 24)
+        source = dict(file=take["file"],duration=1,number=2)
+        for side, channel in (("next",0),("previous",2)):
+            with Image.open(continuity.cut_frame(self.store,source,side,"16:9","480P")) as img:
+                self.assertGreater(img.getpixel((img.width//2,img.height//2))[channel], 220)
 
     def test_full_image_batch_identifies_the_two_anchor_images(self):
         self.c.update(takes=[self.take], selected=self.take["id"])

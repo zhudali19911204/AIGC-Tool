@@ -26,9 +26,9 @@ def ffmpeg():
         return None
 
 
-def command(args, cwd=None, check=True):
+def command(args, cwd=None, check=True, timeout=1200):
     return subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                          encoding="utf-8", errors="replace", check=check, timeout=1200,
+                          encoding="utf-8", errors="replace", check=check, timeout=timeout,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 

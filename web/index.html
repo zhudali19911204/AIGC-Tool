@@ -20,6 +20,7 @@
       <button data-do="nav" data-page="board"><i data-icon="board"></i>分镜工作台</button>
       <button data-do="nav" data-page="brief"><i data-icon="script"></i>剧本与简报</button>
       <button data-do="nav" data-page="assets"><i data-icon="layers"></i>资产库</button>
+      <button data-do="nav" data-page="videos"><i data-icon="film"></i>视频库</button>
       <button data-do="nav" data-page="jobs"><i data-icon="queue"></i>任务与导出<span id="job-count"></span></button>
     </nav>
     <div class="rail-label project-label"><span>项目列表</span><button type="button" class="text-btn" id="manage-projects" data-do="manage-projects" title="选择要删除的项目">管理</button></div>
@@ -42,7 +43,7 @@
           </section>
           <section class="panel timeline"><header class="panel-head"><h2><i data-icon="film"></i>片段与分镜 <small id="shot-count"></small></h2><div class="timeline-actions"><button class="text-btn" data-do="add"><i data-icon="plus"></i>添加镜头</button><button type="button" class="button light" data-do="score"><i data-icon="volume"></i>生成配乐</button><button type="button" class="button accent" data-do="assemble"><i data-icon="clap"></i>合成成片</button></div></header><div id="strip" class="strip"></div></section>
         </div>
-        <section class="panel inspector"><header class="panel-head"><h2><i data-icon="sliders"></i>镜头详情</h2><span class="mono" id="inspector-no"></span></header><div id="inspector"></div></section>
+        <section class="panel inspector"><header class="panel-head"><h2 id="inspector-title"><i data-icon="sliders"></i>镜头详情</h2><span class="mono" id="inspector-no"></span></header><div id="inspector" role="region" aria-labelledby="inspector-title" tabindex="0"></div></section>
       </div>
     </section>
     <section id="quick-view" class="wide-view" hidden>
@@ -86,6 +87,29 @@
       </div><div class="form-actions"><button class="button light" data-do="asset-upload"><i data-icon="plus"></i>导入图片</button><button class="button accent" data-do="asset-generate"><i data-icon="spark"></i>生成资产图</button><button type="button" class="button accent" data-do="library-new-voice" hidden><i data-icon="plus"></i>添加音色</button></div></div>
       <div class="library-search"><input id="library-search" type="search" aria-label="搜索资产" placeholder="搜索名称或描述"><select id="library-scope" aria-label="资产状态"><option value="active">资产库</option><option value="archived">已归档</option></select></div>
       <div id="asset-grid" class="asset-grid"></div>
+    </section>
+    <section id="videos-view" class="wide-view" hidden>
+      <div class="library-bar"><div class="tabs video-scopes" aria-label="视频范围">
+        <button type="button" data-do="video-scope" data-scope="all" aria-pressed="true" class="active">全部视频</button>
+        <button type="button" data-do="video-scope" data-scope="favorites" aria-pressed="false">我的收藏</button>
+      </div><div class="form-actions">
+        <button type="button" class="button light" data-do="video-multi" aria-pressed="false" aria-controls="video-selection">多选</button>
+        <button type="button" class="button light" data-do="video-refresh">刷新</button>
+      </div></div>
+      <div class="library-search video-filters">
+        <input id="video-search" type="search" aria-label="搜索视频" placeholder="搜索项目、镜头或版本">
+        <select id="video-project" aria-label="按项目筛选"><option value="all">全部项目</option></select>
+        <select id="video-kind" aria-label="按视频类型筛选"><option value="">全部类型</option><option>分镜版本</option><option>片段原片</option><option>整片试拍</option><option>导出成片</option><option>历史视频</option></select>
+        <span id="video-count" class="hint" aria-live="polite"></span>
+      </div>
+      <p id="video-status" class="hint" role="status"></p>
+      <div id="video-selection" role="group" aria-label="批量管理视频" hidden>
+        <label><input type="checkbox" id="video-select-all"> <span id="video-select-all-label">全选当前结果</span></label>
+        <span id="video-selected-count" class="hint" aria-live="polite"></span>
+        <button type="button" class="button subtle danger" data-do="video-batch-remove" disabled><i data-icon="trash"></i>删除所选视频</button>
+      </div>
+      <div id="video-grid" class="asset-grid video-grid"></div>
+      <button type="button" class="button light" data-do="video-more" hidden>显示更多</button>
     </section>
     <section id="jobs-view" class="wide-view" hidden></section>
     <section id="chat-view" class="wide-view" hidden>

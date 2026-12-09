@@ -176,7 +176,7 @@ def prepare(store, project, sid, meta, match):
     return refs
 
 
-def cut_clip(source, target, start, duration):
+def cut_clip(source, target, start, duration, *, fit_one_second=False):
     if target.is_file():
         return
     ffmpeg = export.ffmpeg()
@@ -184,9 +184,16 @@ def cut_clip(source, target, start, duration):
         raise Problem("片段已生成，请运行 setup.cmd 安装 FFmpeg 后继续原任务，工作台将从原片剪出分镜。")
     temp = target.with_name(target.stem + "-" + uuid.uuid4().hex + ".tmp.mp4")
     try:
+        filters = []
+        if fit_one_second:
+            # Sample even frames in the first half and odd frames in the second.
+            # This keeps both cut frames when fitting 48 frames to the 24 fps timeline.
+            filters = ["-vf", "fps=24,tpad=stop_mode=clone:stop_duration=2,trim=end_frame=48,"
+                       "select='eq(mod(n,2),gte(n,24))',setpts=N/(24*TB)",
+                       "-af", "asetpts=PTS-STARTPTS,atempo=2,apad"]
         export.command([ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-ss", str(start),
                         "-i", str(source), "-t", str(duration), "-map", "0:v:0", "-map", "0:a:0?",
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
+                        *filters, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
                         "-threads", "2", "-c:a", "aac", "-movflags", "+faststart", str(temp)])
         temp.replace(target)
     except (OSError, subprocess.SubprocessError) as exc:

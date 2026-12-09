@@ -83,6 +83,7 @@ WAN = """这是用户在当前交互会话中为选定分镜发起的万相视�
 CONTINUOUS_WAN = continuity.GUIDANCE + CHARACTER_DIRECTIONS + """
 观察本次消息附带的本镜参考图和前镜视频画面表。以 shot 中用户已有的动作、运镜、台词及创作意图为基础，
 原提示词和当前画面描述或运镜有出入时，按当前编辑的镜头执行。
+如有 shotNotes，落实本次针对该分镜的微调要求。按 frameNeighbors 中提供的方向分别安排开头或结尾。
 把必要的衔接细节写进一段可直接交给万相的中文提示词。只把本次视频的提示词写到 continuity-prompt.json，
 格式为 {"contextId":"当前资料中的 contextId","prompt":"本镜完整提示词"}。然后执行下面的生成命令。
 """ + WAN
@@ -215,9 +216,13 @@ class Agent:
                     return [node, str(script)]
         return [cmd] if cmd else []
 
-    def prepare(self, project, kind, sid, image=None, match_frames=None, optimization=None):
+    def prepare(self, project, kind, sid, image=None, match_frames=None, optimization=None, shot_notes=None):
         shot = shot_by_id(project, sid) if sid else None
         meta = {k: project[k] for k in BRIEF_FIELDS}
+        if shot_notes is not None:
+            notes = string(shot_notes, 2000)
+            if notes:
+                meta["shotNotes"] = notes
         refs = []
         if kind == "image":
             if sid or not isinstance(image, dict):
@@ -260,10 +265,16 @@ class Agent:
             neighbors = continuity.adjacent_versions(project, sid)
             next_head = neighbors["next"] if meta["previousShots"] else None
             if match_frames is not None:
-                continuity.check_frame_choice(neighbors, match_frames)
-            if next_head or match_frames is not None or (kind == "optimize" and any(neighbors.values())):
+                neighbors = continuity.check_frame_choice(neighbors, match_frames, optional_sides=True)
+                next_head = neighbors.get("next")
+                if neighbors:
+                    meta.update(frameNeighbors=neighbors, matchFrames=True)
+            elif next_head or (kind == "optimize" and any(neighbors.values())):
                 meta["frameNeighbors"] = neighbors
             meta["contextId"] = continuity.shot_signature(meta["previousShots"], project, shot, next_head)
+            if meta.get("matchFrames") or meta.get("shotNotes"):
+                meta["contextId"] = continuity.signature([{"shot":meta["contextId"], "frames":neighbors if meta.get("matchFrames") else {},
+                                                         "notes":meta.get("shotNotes", ""), "prompt":shot["prompt"]}])
             meta["shot"] = {k: shot[k] for k in ("title", "visual", "camera", "duration", "line", "prompt")}
             selected = shot_assets(project, shot)
             meta["promptCharacters"] = prompt_characters(selected)
@@ -278,6 +289,7 @@ class Agent:
             if kind == "prompt":
                 return meta, refs, PROMPT
             meta["referenceSelection"] = continuity.reference_selection(project, shot)
+            meta["targetTake"] = shot["selected"]
             adopted = shot.get("promptContext")
             text_digest = hashlib.sha256(shot["prompt"].encode()).hexdigest()
             has_history = any(row.get("file") or row["prompt"] or row["visual"] or row["camera"]
@@ -292,6 +304,11 @@ class Agent:
             raise Problem("请选择要生成的镜头。")
         shots = [shot] if single_video else project["shots"]
         duration = sum(s["duration"] for s in shots)
+        if single_video and duration == 1:
+            if not export.ffmpeg():
+                raise Problem("回填 1 秒分镜需要 FFmpeg，请运行 setup.cmd 安装视频剪辑组件。", 422)
+            meta["timelineDuration"] = duration
+            duration = 2
         if not 2 <= duration <= 30:
             raise Problem("万相单次支持 2–30 秒，请在分镜工作台按片段生成。")
         parts = [project["style"]] if project["style"] else []
@@ -300,10 +317,14 @@ class Agent:
         start = 0
         for s in shots:
             core = s["prompt"] or "。".join(filter(None, (s["visual"], s["camera"])))
+            if single_video:
+                core = "\n".join(dict.fromkeys(filter(None, (s["visual"], s["camera"], s["prompt"]))))
+                if not core and (refs or meta.get("shotNotes")):
+                    core = "依据本镜素材和创作要求完成一个连续动作。"
             if kind == "rough" and s.get("promptContext") == {"refineText": hashlib.sha256(core.encode()).hexdigest()}:
                 core = f"画面描述：{s['visual']}。景别与运镜：{s['camera']}。沿用原提示词中符合上述调度的细节：{core}"
-            if not core and match_frames is not None:
-                core = "依据剧本和衔接画面，从前镜正在进行的动作继续拍摄。"
+            if not core and meta.get("matchFrames"):
+                core = "依据剧本和选定的衔接画面安排本镜动作。"
             if not core:
                 raise Problem("请先填写镜头画面或万相提示词。")
             labels, numbers = [], {}
@@ -318,7 +339,8 @@ class Agent:
                 labels.append(f"{label}参考图{index}。")
             if pack_references:
                 core = segments.bind_image_numbers(core, numbers)
-            parts.append(f"[{start}–{start + s['duration']}秒] {core} " + "".join(labels))
+            end = duration if single_video else start + s["duration"]
+            parts.append(f"[{start}–{end}秒] {core} " + "".join(labels))
             start += s["duration"]
         if len(refs) > INLINE_IMAGES:
             if not pack_references:
@@ -330,12 +352,11 @@ class Agent:
             raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
         if single_video:
             meta["referenceText"] = "".join(labels)
-        if match_frames is not None:
-            direction = "从给定首帧开始，承接人物动作与运动方向。"
-            if next_head:
-                direction += "将动作自然推进至给定尾帧的姿态和构图。"
-            meta.update(matchFrames=True, targetTake=shot["selected"], requireContinuityPrompt=True,
-                        referenceText="" if refs else direction)
+        if meta.get("matchFrames"):
+            direction = "参照前镜尾帧安排本镜开头的动作和构图。" if neighbors.get("previous") else ""
+            if neighbors.get("next"):
+                direction += "参照后镜首帧安排本镜结束时的姿态和构图。"
+            meta.update(requireContinuityPrompt=True, referenceText="" if refs else direction)
             instruction = ("万相将同时收到本镜全部参考图和相邻镜的衔接画面。逐张观察本镜参考图，用人物原名及外貌、"
                            "服装、场景和所选道具的外观写动作，按相邻画面安排动作起点与落点。工作台会自动写入最终图号。"
                            if refs else direction)
@@ -411,7 +432,7 @@ class Agent:
         return "cmd.exe /d /c " + name + ".cmd"
 
     def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None,
-               match_frames=None, optimization=None, insertion=None):
+               match_frames=None, optimization=None, insertion=None, shot_notes=None):
         if kind == "lipsync":
             raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
@@ -426,10 +447,12 @@ class Agent:
                 raise Problem("插入位置仅适用于追加片段草案。")
             if optimization is not None and kind != "optimize":
                 raise Problem("优化选项仅用于镜头优化任务。")
+            if shot_notes is not None and kind != "video":
+                raise Problem("本次微调要求仅适用于生成当前分镜。")
             if match_frames is not None:
                 if kind not in ("video", "segment") or not sid:
                     raise Problem("请选择要续拍的镜头或片段。")
-                if cast or lines:
+                if kind == "segment" and (cast or lines):
                     raise Problem("首帧续拍与参考音色属于两种万相输入模式，请选择一种。")
             if cast or lines:
                 if kind not in ("video", "segment", "rough") or (kind == "rough" and sid):
@@ -468,7 +491,7 @@ class Agent:
                 profile = voice_profiles.lookup(self.store, audio["profileId"])
             meta, refs, command = audio_tool.prepare(p, shot, kind, audio, profile), [], SPEECH
         else:
-            meta, refs, command = self.prepare(draft, kind, sid, image, match_frames, optimization)
+            meta, refs, command = self.prepare(draft, kind, sid, image, match_frames, optimization, shot_notes)
         if kind == "segment" and len(meta["plannedShots"]) > 1 and not export.ffmpeg():
             raise Problem("请先运行 setup.cmd 安装片段分镜剪辑组件。", 422)
         if kind == "image" and image.get("voice"):
@@ -531,7 +554,7 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles or kind in ("autocut", "segment", "insert_segment"):
+            if roles or kind in ("autocut", "video", "segment", "insert_segment"):
                 return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
@@ -894,6 +917,12 @@ class Agent:
                     segments.import_video(self.store, job, folder, out["task_id"])
                 elif video_job:
                     dest = self.store.asset("media/" + jid + ".mp4")
+                    video_spec = continuity.archived_input(folder / "input.json") if job["kind"] == "video" else {}
+                    original = folder / "video.mp4"
+                    local_take = original
+                    if video_spec.get("timelineDuration") == 1 and not dest.exists():
+                        local_take = folder / "shot-1s.mp4"
+                        segments.cut_clip(original, local_take, 0, 1, fit_one_second=True)
                     with self.store.db(write=True) as con:
                         row = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
                         if not row or row["status"] not in ("running", "paused", "error"):
@@ -908,7 +937,6 @@ class Agent:
                             p["roughs"].append(take)
                         else:
                             s = shot_by_id(p, job["shot"])
-                            video_spec = continuity.archived_input(folder / "input.json") if job["kind"] == "video" else {}
                             record = folder / "submitted-prompt.json"
                             if record.is_file():
                                 submitted = read_json(record)
@@ -921,8 +949,8 @@ class Agent:
                                                       for side, src in video_spec["frameNeighbors"].items() if src}
                             if "referenceSelection" in video_spec and video_spec["referenceSelection"] != continuity.reference_selection(p, s):
                                 message = "本镜参考图已变更，结果已加入镜头版本，可手动选用"
-                            elif video_spec.get("matchFrames") and not continuity.matching_take_is_current(p, s, video_spec):
-                                message = "衔接设置已变更，结果已加入镜头版本，可手动选用"
+                            elif "targetTake" in video_spec and not continuity.matching_take_is_current(p, s, video_spec):
+                                message = "分镜或衔接设置已变更，结果已加入镜头版本，可手动选用"
                             elif job["kind"] == "lipsync":
                                 ref = read_json(folder / "input.json")["recording"]
                                 take.update(source="万相 · 录音对口型", lipSync=ref)
@@ -933,9 +961,11 @@ class Agent:
                             else:
                                 s["selected"] = jid
                         if not dest.exists():
-                            (folder / "video.mp4").replace(dest)
+                            local_take.replace(dest)
                         self.store.put(con, p)
                         con.execute("UPDATE jobs SET status='done',message=? WHERE id=?", (message, jid))
+                    if video_spec.get("timelineDuration") == 1:
+                        original.unlink(missing_ok=True)
                 else:
                     if job["kind"] == "board":
                         script = string(out.get("script"), 30000)

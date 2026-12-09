@@ -424,9 +424,21 @@ class Conversation:
                         text += " · 参考本镜 " + "、".join(f"V{r['version']}" for r in data["versionReferences"])
                     if opts["notes"]:
                         text += "\n" + opts["notes"]
+                elif data.get("kind") == "video":
+                    text = f"生成当前分镜 · {data['shot']['title']}"
+                    if data.get("matchFrames"):
+                        for side, label in (("previous", "前镜尾帧"), ("next", "后镜首帧")):
+                            source = data["frameNeighbors"].get(side)
+                            if source:
+                                text += f" · {label}（镜头 {source['number']:02d} · V{source['version']}）"
+                    if data.get("previousShots"):
+                        shots = data["previousShots"]
+                        text += f" · 参考前 {len(shots)} 镜，其中 {sum(bool(s.get('file')) for s in shots)} 个已选版本"
+                    if data.get("shotNotes"):
+                        text += "\n" + data["shotNotes"]
                 elif data.get("previousShots"):
                     shots = data["previousShots"]
-                    text = f"参考前 {len(shots)} 镜 · {sum(bool(s.get('file')) for s in shots)} 个视频版本 · " + ("生成此镜头" if data.get("kind") == "video" else "生成提示词")
+                    text = f"参考前 {len(shots)} 镜 · {sum(bool(s.get('file')) for s in shots)} 个视频版本 · 生成提示词"
                 else:
                     text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
             self._add("user", text)

@@ -1,5 +1,6 @@
 """Exercise brief and image-task titles in WebView2 with a temporary store and no model calls."""
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import create_app
+from studio import export
 from studio.assets import add_asset
 from studio.store import Problem, new_shot, uid
 from PIL import Image
@@ -37,6 +39,15 @@ def check(window, store, asset_id):
         node = f"document.querySelector({json.dumps(selector)})"
         wait(f"{node}?.getClientRects().length && !{node}.disabled && !{node}.dataset.busy")
         js(f"{node}.click()")
+
+    def click_backdrop():
+        assert js("""(() => {
+            const dialog = document.querySelector('dialog[open]');
+            const point = document.elementFromPoint(1, 1);
+            if (!dialog || dialog.getBoundingClientRect().top <= 1 || point !== dialog) return false;
+            point.dispatchEvent(new MouseEvent('click', {bubbles:true, clientX:1, clientY:1}));
+            return dialog.open;
+        })()"""), "Clicking outside closed the dialog or missed its backdrop"
 
     def fresh():
         click('.head-actions [data-do=brief]')
@@ -134,6 +145,11 @@ def check(window, store, asset_id):
         if category == "prop":
             click('.library-types [data-category=prop]')
             assert js("Array.from(document.querySelectorAll('.library-types button'),el=>el.textContent)") == ["全部","人物","场景","道具","音色"]
+            for actions in (".modal-head", ".form-actions"):
+                click('#assets-view [data-do=asset-upload]')
+                click_backdrop()
+                click(f'dialog {actions} [data-do=close]')
+                wait("!document.querySelector('dialog').open")
             click('#assets-view [data-do=asset-upload]')
             assert js("document.querySelector('#asset-form').elements.category.value") == "prop"
             js("""(() => {
@@ -143,7 +159,13 @@ def check(window, store, asset_id):
                 const input = document.querySelector('#asset-form [type=file]');
                 input.files = files.files;
                 input.dispatchEvent(new Event('change',{bubbles:true}));
+                input.form.elements.prompt.value = '表盘上有细刻度';
             })()""")
+            click_backdrop()
+            assert js("""(() => {
+                const fields = document.querySelector('dialog[open] #asset-form').elements;
+                return [fields.name.value, fields.category.value, fields.prompt.value, fields.file.files[0].name];
+            })()""") == ["铜怀表", "prop", "表盘上有细刻度", "铜怀表.png"]
             click('dialog [data-do=asset-submit]')
             wait("!document.querySelector('dialog').open && document.querySelector('#asset-grid .asset-card strong')?.textContent==='铜怀表'")
             assert js("document.querySelectorAll('#asset-grid .asset-card').length") == 1
@@ -179,14 +201,122 @@ def check(window, store, asset_id):
     assert js("document.querySelectorAll('#picker-grid .picker-card').length") == 1
     click('#picker-grid input')
     click('dialog [data-do=asset-apply]')
-    click('[data-do=tab][data-tab=prompt]')
-    wait("!!document.querySelector('#inspector .prompt-refs img[alt=\"道具 · 铜怀表\"]')")
+    wait("!!document.querySelector('#inspector .shot-references img[alt=\"铜怀表\"]')")
+    assert js("document.querySelector('#inspector .linked-asset small').textContent") == "图1 · 道具"
+    assert js("document.querySelector('#inspector [data-field=prompt]').value") == "镜头推近。"
     click('#nav [data-page=quick]')
     click('[data-do=quick-pick][data-type=prop]')
     wait("document.querySelector('#quick-picker .picker-card')?.textContent.includes('铜怀表')")
     click('#quick-picker input')
     click('dialog [data-do=quick-apply]')
     wait("document.querySelector('#quick-groups .quick-asset figcaption')?.textContent==='铜怀表'")
+
+    # Two versions in one project and an independently stored clip in the other.
+    files = ["media/"+uid()+".mp4" for _ in range(3)]
+    export.command([export.ffmpeg(),"-nostdin","-loglevel","error","-f","lavfi","-i",
+                    "color=blue:s=96x64:r=12:d=1","-c:v","libx264",str(store.asset(files[0]))])
+    for file in files[1:]:
+        shutil.copyfile(store.asset(files[0]),store.asset(file))
+    takes = [dict(id=uid(),file=file,source="万相") for file in files]
+    store.update(generated_id,lambda p:p["shots"][0].update(title="灯光亮起",takes=takes[:2],selected=takes[0]["id"]))
+    other = new_shot(dict(title="窗外"))
+    other.update(takes=takes[2:],selected=takes[2]["id"])
+    store.update(saved_id,lambda p:p.update(shots=[other]))
+    click('#nav [data-page=videos]')
+    wait("document.querySelectorAll('#video-grid .video-card').length===3")
+    assert js("document.querySelector('#project-name').textContent")=="视频库"
+    js(f"""(() => {{
+        const filter=document.querySelector('#video-project');filter.value={json.dumps(generated_id)};
+        filter.dispatchEvent(new Event('change'));
+    }})()""")
+    wait("document.querySelectorAll('#video-grid .video-card').length===2")
+    js("""(() => {
+        const s=document.querySelector('#video-search');s.value='V2';s.dispatchEvent(new Event('input'));
+        document.querySelector('#video-grid img').loading='eager';
+    })()""")
+    wait("document.querySelectorAll('#video-grid .video-card').length===1 && document.querySelector('#video-grid img').naturalWidth>0")
+    click('#video-grid [data-do=video-play]')
+    wait("!!document.querySelector('dialog[open] .film-player')?.currentSrc")
+    assert files[1].split("/")[1][:-4] in js("document.querySelector('dialog video').currentSrc")
+    click('dialog [data-do=video-favorite]')
+    wait("document.querySelector('dialog [data-do=video-favorite]').getAttribute('aria-pressed')==='true'")
+    click('dialog .modal-head [data-do=close]')
+    click('[data-do=video-scope][data-scope=favorites]')
+    click('#nav [data-page=assets]')
+    click('#nav [data-page=videos]')
+    wait("document.querySelectorAll('#video-grid .video-card').length===1 && document.querySelector('#video-grid .asset-caption strong').textContent.includes('V2')")
+    assert store.read(generated_id)["shots"][0]["selected"]==takes[0]["id"]
+    click('#video-grid [data-do=video-remove]')
+    wait("!!document.querySelector('dialog[open] [data-do=video-delete]')")
+    click('dialog .form-actions [data-do=close]')
+    assert store.asset(files[1]).is_file()
+    click('#video-grid [data-do=video-remove]')
+    click('dialog [data-do=video-delete]')
+    wait("!document.querySelector('dialog').open && document.querySelector('#video-count').textContent==='0 个视频'")
+    assert not store.asset(files[1]).exists()
+    assert store.asset(files[0]).is_file() and store.asset(files[2]).is_file()
+    assert store.read(generated_id)["shots"][0]["takes"] == takes[:1]
+    check_batch_videos(store, files, generated_id, saved_id, js, click, wait)
+
+
+def check_batch_videos(store, files, first_project, second_project, js, click, wait):
+    def filter_project(value):
+        js(f"""(() => {{
+            const el=document.querySelector('#video-project');el.value={json.dumps(value)};
+            el.dispatchEvent(new Event('change'));
+        }})()""")
+
+    # A filtered selection spans all pages, including cards not yet rendered.
+    for _ in range(37):
+        shutil.copyfile(store.asset(files[0]),store.asset("media/"+uid()+".mp4"))
+    js("const s=document.querySelector('#video-search');s.value='';s.dispatchEvent(new Event('input'))")
+    click('[data-do=video-scope][data-scope=all]')
+    click('[data-do=video-refresh]')
+    wait("!!document.querySelector('#video-project option[value=unknown]')")
+    filter_project("unknown")
+    click('[data-do=video-multi]')
+    wait("document.querySelectorAll('#video-grid [data-video-pick]').length===36")
+    click('#video-select-all')
+    wait("document.querySelector('#video-selected-count').textContent.includes('已选 37 个')")
+    click('[data-do=video-more]')
+    wait("document.querySelectorAll('#video-grid input:checked').length===37")
+    click('#video-grid .video-pick .asset-caption')
+    wait("document.querySelector('#video-select-all').indeterminate")
+    click('[data-do=video-refresh]')
+    wait("!document.querySelector('[data-do=video-refresh]').dataset.busy && document.querySelectorAll('#video-grid input:checked').length===36")
+    click('[data-do=video-multi]')
+    wait("document.querySelector('#video-selection').hidden")
+    click('[data-do=video-multi]')
+    assert js("document.querySelector('[data-do=video-batch-remove]').disabled")
+
+    filter_project(first_project)
+    click('#video-grid .video-pick .video-cover')
+    filter_project(second_project)
+    click('#video-select-all')
+    wait("document.querySelector('#video-selected-count').textContent.includes('筛选外 1 个')")
+    click('[data-do=video-batch-remove]')
+    wait("document.querySelectorAll('dialog[open] .video-removal-list>li').length===2")
+    assert js("document.querySelector('dialog').textContent.includes('2 个分镜需要重新选择')")
+    click('dialog .form-actions [data-do=close]')
+    assert store.asset(files[0]).is_file() and store.asset(files[2]).is_file()
+
+    # Protect the first project's clip, then confirm the remaining two together.
+    job = store.add_job(first_project,None,"export","测试导出",video_inputs=[files[0]])
+    filter_project("unknown")
+    orphan_id = js("document.querySelector('#video-grid input').dataset.videoPick")
+    click('#video-grid input')
+    click('[data-do=video-batch-remove]')
+    wait("!!document.querySelector('dialog[open] [data-do=video-exclude-busy]')")
+    assert js("document.querySelector('dialog [data-do=video-delete]').disabled")
+    click('dialog [data-do=video-exclude-busy]')
+    wait("document.querySelectorAll('dialog[open] .video-removal-list>li').length===2")
+    assert js("document.querySelector('dialog [data-do=video-delete]').textContent.includes('删除 2 个视频')")
+    click('dialog [data-do=video-delete]')
+    wait("!document.querySelector('dialog').open && document.querySelector('#video-selection').hidden && document.querySelector('#video-count').textContent==='36 个视频'")
+    assert store.asset(files[0]).is_file() and not store.asset(files[2]).is_file()
+    assert not store.asset("media/"+orphan_id.removeprefix("media-")+".mp4").exists()
+    assert store.read(second_project)["shots"][0]["selected"] is None
+    store.set_job(job,"done","")
 
 
 def main():
@@ -224,7 +354,7 @@ def main():
             agent.shutdown()
         if errors:
             raise AssertionError(errors[0])
-        print("PASS: brief and asset task titles, prop import and filters, storyboard and quick-film prop selection")
+        print("PASS: brief, asset import, shot selection, video filters, favorites, single and bulk deletion")
 
 
 if __name__ == "__main__":
