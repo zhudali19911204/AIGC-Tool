@@ -12,7 +12,7 @@ from queue import SimpleQueue
 
 from .assets import board_shot_assets
 from .store import Problem
-from . import shot_optimization
+from . import segments, shot_optimization
 from .vision import pending_part, prompt_attachments, visual_turns
 from .wan_tool import atomic_json, prompt_name_issue
 
@@ -315,15 +315,20 @@ class Conversation:
                 shots = draft.get("shots")
                 if not isinstance(draft.get("script"), str) or not isinstance(shots, list) or not all(isinstance(s, dict) for s in shots):
                     return
-                board_shot_assets(manifest["assets"], draft["script"], shots, require_all=True,
-                                  characters=manifest.get("promptCharacters"))
+                assignments = (board_shot_assets(manifest["assets"], draft["script"], shots, require_all=True,
+                                                 characters=manifest.get("promptCharacters"))
+                               if manifest.get("assets") else [[] for _ in shots])
+                if "segmentDurations" in manifest:
+                    rows = [dict(duration=s.get("duration"), assetIds=ids) for s, ids in zip(shots, assignments)]
+                    segments.assign(rows, shots, manifest["segmentDurations"])
+                    segments.check_images(rows)
         except Problem as exc:
             if manifest["kind"] == "optimize":
                 self._add("system", "正在请创作助手补全优化草案。")
                 self._send_blocks([{"type":"text", "text":f"工作台核对了本轮优化草案。{exc} 请按 optimization.fields 和原优化要求修正 result.json。"}])
                 return
             self._add("system", "正在请创作助手补全资产引用和人物名称。")
-            self._send_blocks([{"type":"text", "text":f"工作台核对了本轮 result.json。{exc}\n请按各镜实际引用的资产补全遗漏，在提示词的画面正文中用人物原名分别写明动作。保留原剧情、时长、运镜及所需字段，将完整修订写回 result.json。"}])
+            self._send_blocks([{"type":"text", "text":f"工作台核对了本轮 result.json。{exc}\n请核对片段时长及分镜资产，在提示词正文中用人物原名写清动作。保留原剧情、运镜和总时长，将完整修订写回 result.json。"}])
         except (OSError, ValueError):
             return  # The normal result importer reports unreadable or incomplete files.
 
@@ -390,16 +395,20 @@ class Conversation:
             if add_context:
                 self.sent_visual_context = True
             if add_context and text == "/studio-task":
-                if data.get("requireAllAssets") or data.get("kind") == "optimize" or (data.get("kind") == "prompt" and data.get("promptCharacters")):
+                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
                     self.draft_to_check = data
                 if stage:
                     text = f"根据前段实际视频续写第 {int(stage.parent.name[5:])} 段提示词"
                 elif self.quick_job:
-                    text = f"生成完整视频 · 已附 {count} 张人物与场景素材"
+                    text = f"生成完整视频 · 已附 {count} 张素材图"
                 elif data.get("kind") == "board":
-                    text = f"生成剧本与分镜 · 已附 {len(data['assets'])} 张资产图"
+                    text = "生成剧本与分镜" + (f" · {len(data['segmentDurations'])} 个片段" if data.get("segmentDurations") else "")
+                    if data.get("assets"):
+                        text += f" · 已附 {len(data['assets'])} 张资产图"
                 elif data.get("kind") == "autocut":
                     text = f"AI 自动剪辑 · 已附 {len(data['sources'])} 段素材的画面与时间码"
+                elif data.get("kind") == "segment":
+                    text = f"生成片段 {data['segmentNumber']} · {len(data['plannedShots'])} 个分镜 · {data['duration']} 秒"
                 elif data.get("kind") == "optimize":
                     opts = data["optimization"]
                     text = "优化" + "、".join(shot_optimization.LABELS[k] for k in opts["fields"])

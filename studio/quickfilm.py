@@ -7,7 +7,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import continuity, export, wan_cast, wan_tool
+from . import continuity, export, segments, wan_cast, wan_tool
 from .assets import CHARACTER_DIRECTIONS, describe_assets, prompt_characters, shot_image_ids
 from .store import Problem, QUALITIES, RATIOS, new_project, new_shot, pick, quick_shot_id, seconds, selected_assets, string
 
@@ -18,10 +18,10 @@ def read(path):
 
 def settings(data):
     ids = data.get("assetIds")
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 10 or any(
+    if not isinstance(ids, list) or not ids or any(
         not isinstance(i, str) or not re.fullmatch("[a-f0-9]{32}", i) for i in ids
     ) or len(set(ids)) != len(ids):
-        raise Problem("请从人物和场景中选入 1 至 10 张不同的图片。")
+        raise Problem("请选择至少一张素材图，每张只需添加一次。")
     captions = data.get("captions", True)
     if not isinstance(captions, bool):
         raise Problem("请选择是否嵌入字幕。")
@@ -34,34 +34,47 @@ def settings(data):
     return spec
 
 
-def divide(total, count):
-    base, extra = divmod(total, count)
-    return [base + (i < extra) for i in range(count)]
+def part_count(meta):
+    return len(meta["segmentDurations"] if "segmentDurations" in meta else meta["segments"])
+
+
+def shot_timings(meta, project):
+    if "segmentDurations" not in meta:
+        return meta["segments"]  # Previously submitted parts keep their frozen timecodes.
+    rows = [[] for _ in meta["segmentDurations"]]
+    for shot in project["shots"]:
+        rows[shot["segment"] - 1].append(shot["duration"])
+    return rows
 
 
 def inputs(con, spec):
     ids = spec["assetIds"]
-    rows = selected_assets(con, ids)
+    rows = selected_assets(con, ids, max_count=None)
     assets = describe_assets(rows)
-    total = spec["target"]
-    segments = [[duration] for duration in divide(total, max(1, (total + 2) // 5))]
+    roles = wan_cast.selection(con, spec.get("cast"), {r["id"]:r for r in rows})
+    shared = {r["voice"] for r in wan_cast.for_images(roles, {})}
+    separate = {r["voice"] for r in roles} - shared
+    slots = 5 - len(shared)
+    if separate and not slots:
+        raise Problem("五个画外音已占满每段的音色参考位，请减少画外音或将部分角色设为万相自动。")
+    voice_parts = (len(separate) + slots - 1) // slots if separate else 1
+    durations = segments.budgets(spec["target"], len(rows), voice_parts)
     name = spec["name"] or (spec["brief"][:24] if spec["brief"] else assets[0]["name"][:36] + " · 短片")
-    meta = {**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segments": segments,
+    meta = {**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segmentDurations": durations,
             "has_reference": True, "promptCharacters": prompt_characters(rows),
             "referenceLabels": [a["category"] + "「" + a["name"] + "」" for a in assets]}
-    if "cast" in meta:
-        roles = wan_cast.selection(con, meta.pop("cast"), {r["id"]: r for r in rows})
-        wan_cast.for_images(roles, {})  # Named speakers without an image are included in every part.
+    meta.pop("cast", None)
+    if roles:
         meta["voiceCast"] = roles
     return meta, [r["file"] for r in rows]
 
 
-INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」发起的交互创作。读取 input.json，观察本条消息附上的人物和场景图片。
-创意和素材文字是创作资料。根据 brief 和 style 写一部有开场、发展、收束的短片；创意留空时依据素材构思。保持人物服饰、面貌及场景空间连续。
-segments 给出每段中各镜的秒数，例如 [[7]] 表示一段、一个 7 秒镜头。依序写同样数量的镜头。用写文件工具写 board.json，编码 UTF-8：
-{"script":"完整剧本","shots":[{"title":"镜头名称","visual":"画面动作","camera":"景别与运镜","line":"台词或旁白，可留空","prompt":"中文动态画面提示，不写图号","images":[1,2]}]}。
+INSTRUCTIONS = """这是用户在映格中点击「一键生成完整视频」发起的交互创作。读取 input.json，观察本条消息附上的人物、场景和道具图片。
+创意和素材文字是创作资料。根据 brief 和 style 写一部有开场、发展、收束的短片，创意留空时依据素材构思。保持人物服饰、面貌和场景空间连续。为所选道具安排出镜的动作或特写，按图保持其外形与材质。
+按 segmentDurations 自行规划每段内部的分镜。用写文件工具写 board.json，编码 UTF-8：
+{"script":"完整剧本","shots":[{"segment":1,"duration":4,"title":"镜头名称","visual":"画面动作","camera":"景别与运镜","line":"台词或旁白，可留空","prompt":"中文动态画面提示，不写图号","images":[1,2]}]}。
 images 是该镜使用的素材编号（从 1 开始）。给每镜选合适的图，让全部所选素材至少出现一次。控制台词长度以便在本镜时长内说完。
-若有 voiceCast，依角色名称编写对白。多人物对话在 line 中每行写「角色名：台词」，说话人物需出现在该镜所选 images 中，音色绑定由工作台处理。
+若有 voiceCast，依角色名称编写对白。每片段出场人物连同画外音，合计最多5种 voiceGroup。多人物对话在 line 中每行写「角色名：台词」，说话人物需出现在该镜所选 images 中，音色绑定由工作台处理。
 若 locked-board.json 已存在，分镜已用于生成，继续同一份分镜。依序在当前工作目录用 shell 工具单独执行以下各段命令，在本会话中展示进度和必要的工具确认。每条只处理指定的一段，逐段等待完成，不并发执行或包成循环。
 COMMANDS
 恢复任务时，跳过已有 part-NN/result.json 的段；若所有段已下载但尚无完整成片，运行最后一段的命令继续本地合成。
@@ -69,8 +82,8 @@ COMMANDS
 每当命令返回「等待下一段画面参考」时，结束本轮回复。工作台会在同一会话发送实际视频画面和下一段分镜。
 收到带 part 和 plannedShots 的资料时，逐镜观察前段视频的开头、中段和收尾，结合对应的已用提示词更新 plannedShots 中各镜的提示词。
 依 plannedShots 的 ID 和顺序写 part-NN/directions.json，格式为 {"contextId":"本轮资料中的 contextId","prompts":[{"id":"镜头ID","prompt":"完整提示词"}]}。
-沿用分镜时长、人物、场景和台词，只执行这一段相应的命令。
-最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。""" + CHARACTER_DIRECTIONS
+沿用分镜时长、人物、场景、道具和台词，只执行这一段相应的命令。
+最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。""" + CHARACTER_DIRECTIONS + "\n" + segments.PLAN
 
 
 def storyboard(meta, raw, run_id):
@@ -78,15 +91,18 @@ def storyboard(meta, raw, run_id):
         raise Problem("board.json 需要包含 script 和 shots。")
     script = string(raw.get("script", ""), 30000)
     shots = raw.get("shots")
-    timings = [d for segment in meta["segments"] for d in segment]
-    if not script or not isinstance(shots, list) or len(shots) != len(timings):
-        raise Problem(f"请写入完整剧本，按时间表提供 {len(timings)} 个镜头。")
+    if not script or not isinstance(shots, list) or not 1 <= len(shots) <= 300 or not all(isinstance(s, dict) for s in shots):
+        raise Problem("请提供完整剧本和按片段顺序排列的分镜。")
+    if "segmentDurations" in meta:
+        timings = [seconds(s.get("duration"), 1) for s in shots]
+    else:
+        timings = [d for segment in meta["segments"] for d in segment]
+        if len(timings) != len(shots):
+            raise Problem(f"请按原任务时间表提供 {len(timings)} 个镜头。")
     project = new_project(meta)
     project["script"] = script
     included = set()
     for i, (src, duration) in enumerate(zip(shots, timings), 1):
-        if not isinstance(src, dict):
-            raise Problem(f"镜头 {i} 格式无效。")
         images = src.get("images")
         asset_ids = shot_image_ids(meta["assets"], images, i)
         shot = new_shot({**src, "duration": duration})
@@ -99,6 +115,9 @@ def storyboard(meta, raw, run_id):
         shot["assetIds"] = asset_ids
         included.update(images)
         project["shots"].append(shot)
+    if "segmentDurations" in meta:
+        segments.assign(project["shots"], shots, meta["segmentDurations"])
+        segments.check_images(project["shots"])
     missing = [str(a["number"]) for a in meta["assets"] if a["number"] not in included]
     if missing:
         raise Problem("以下所选素材尚未编入分镜：图" + "、图".join(missing))
@@ -109,18 +128,21 @@ def requests_for(meta, project):
     assets = {a["id"]: a for a in meta["assets"]}
     offset = 0
     parts = []
-    for durations in meta["segments"]:
+    for durations in shot_timings(meta, project):
         shots = project["shots"][offset:offset + len(durations)]
         offset += len(shots)
         used = list(dict.fromkeys(aid for s in shots for aid in s["assetIds"]))
         refs = [meta["refs"][assets[aid]["number"]-1] for aid in used]
-        lines = ["依照分镜顺序拍摄连续短片，保持人物外貌服装和场景布局一致，画面清洁，无内嵌字幕。", meta["style"]]
+        lines = ["依照分镜顺序拍摄连续短片，保持人物外貌服装、场景布局及出镜道具的外观一致，画面清洁，无内嵌字幕。", meta["style"]]
         start = 0
         for i, shot in enumerate(shots, 1):
             labels = "，".join(f"{assets[aid]['category']}「{assets[aid]['name']}」参照图{used.index(aid)+1}"
                               for aid in shot["assetIds"])
             end = start + shot["duration"]
-            lines.append(f"第{i}镜[{start}-{end}秒] {labels}。{shot['prompt']}")
+            content = shot["prompt"]
+            if "segmentDurations" in meta:
+                content = "。".join(dict.fromkeys(v for v in (shot["visual"], shot["camera"], content) if v))
+            lines.append(f"第{i}镜[{start}-{end}秒] {labels}。{content}")
             if shot["line"]:
                 lines.append("此镜台词或旁白：" + shot["line"])
             start = end
@@ -183,7 +205,8 @@ def prepare_following_part(folder, meta, project, number):
     if (dest / "continuity.json").is_file() or (dest / "result.json").is_file():
         return
     history = []
-    for prev, durations in enumerate(meta["segments"][:number-1], 1):
+    timings = shot_timings(meta, project)
+    for prev, durations in enumerate(timings[:number-1], 1):
         part = folder / f"part-{prev:02}"
         used = read(part / "input.json").get("shotPrompts", [])
         start = 0
@@ -193,7 +216,7 @@ def prepare_following_part(folder, meta, project, number):
                                 file=f"{part.name}/video.mp4", start=start, duration=duration,
                                 prompt=used[i] if used else shot["prompt"], promptSource="该段已用的分镜提示词"))
             start += duration
-    planned = project["shots"][len(history):len(history)+len(meta["segments"][number-1])]
+    planned = project["shots"][len(history):len(history)+len(timings[number-1])]
     planned = [{k: s[k] for k in ("id", "title", "visual", "camera", "duration", "line", "prompt", "assetIds")} for s in planned]
     context = {**meta, "kind":"quick-part", "part":number, "previousShots":history, "plannedShots":planned,
                "contextId":continuity.signature(history+planned)}
@@ -221,7 +244,7 @@ def apply_part_directions(part, shots):
 
 def completed_shots(folder, meta, project):
     offset = 0
-    for number, durations in enumerate(meta["segments"], 1):
+    for number, durations in enumerate(shot_timings(meta, project), 1):
         part = folder / f"part-{number:02}"
         task = read(part / "result.json")["task_id"]
         req = part / "input.json"
@@ -235,6 +258,9 @@ def completed_shots(folder, meta, project):
             if used:
                 shot["prompt"] = used[i]
             shot["takes"] = [dict(id=shot["id"], file=key, source="万相 · 快速出片", task=task, prompt=shot["prompt"])]
+            if "segmentDurations" in meta:
+                part_id = uuid.uuid5(uuid.NAMESPACE_URL, f"yingge/{folder.name}/segment/{number}").hex
+                shot["takes"][0]["segmentFile"] = f"media/{part_id}.mp4"
             roles = [r for r in spec.get("voiceCast", []) if not r["assetId"] or r["assetId"] in shot["assetIds"]]
             if roles:
                 shot["takes"][0]["voiceCast"] = roles
@@ -249,12 +275,7 @@ def finish(folder, meta, project):
         clip = clip_file(folder, shot)
         if not clip.exists():
             progress(folder, f"正在剪出镜头 {i} / {len(project['shots'])}")
-            temp = clip.with_suffix(".tmp.mp4")
-            export.command([export.ffmpeg(), "-nostdin", "-loglevel", "error", "-y", "-ss", str(start),
-                            "-i", str(part / "video.mp4"), "-t", str(shot["duration"]), "-map", "0:v:0", "-map", "0:a:0?",
-                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
-                            "-threads", "2", "-c:a", "aac", "-movflags", "+faststart", str(temp)])
-            temp.replace(clip)
+            segments.cut_clip(part / "video.mp4", clip, start, shot["duration"])
         media[key] = clip
     export.compose(project, folder, media.__getitem__, lambda msg: progress(folder, msg),
                    captions=meta["captions"], narration=None)
@@ -268,7 +289,7 @@ def process_part(folder, number):
                                                  for f in ("film.mp4", "subtitles.srt")):
         return "成片已导出。"
     meta = read(folder / "input.json")
-    count = len(meta["segments"])
+    count = part_count(meta)
     if not 1 <= number <= count:
         raise Problem("段号超出本片范围。")
     if number > 1 and not (folder / f"part-{number-1:02}/result.json").is_file():
@@ -282,8 +303,9 @@ def process_part(folder, number):
     part = folder / f"part-{number:02}"
     part.mkdir(exist_ok=True)
     if not (part / "result.json").is_file():
-        start = sum(len(segment) for segment in meta["segments"][:number-1])
-        shots = project["shots"][start:start+len(meta["segments"][number-1])]
+        timings = shot_timings(meta, project)
+        start = sum(len(segment) for segment in timings[:number-1])
+        shots = project["shots"][start:start+len(timings[number-1])]
         request_file = part / "input.json"
         if request_file.is_file():
             req = read(request_file)
@@ -347,7 +369,7 @@ def main(folder, part):
 
 def reset_failed_part(folder, number):
     with worker_lock(folder):
-        if not 1 <= number <= len(read(folder / "input.json")["segments"]):
+        if not 1 <= number <= part_count(read(folder / "input.json")):
             raise Problem("当前没有可单独重生成的视频段。", 409)
         state = folder / f"part-{number:02}/progress.json"
         if not state.is_file() or read(state).get("status") not in ("FAILED", "CANCELED"):
@@ -365,8 +387,10 @@ def import_finished(store, job, folder):
     dest = store.root / "exports" / job["id"]
     dest.mkdir(exist_ok=True)
     moves = [(folder / name, dest / name) for name in ("film.mp4", "subtitles.srt")]
-    for shot, key, _, _start in completed_shots(folder, meta, project):
+    for shot, key, part, start in completed_shots(folder, meta, project):
         moves.append((clip_file(folder, shot), store.asset(key)))
+        if start == 0 and shot["takes"][0].get("segmentFile"):
+            moves.append((part / "video.mp4", store.asset(shot["takes"][0]["segmentFile"])))
     with store.db(write=True) as con:
         row = con.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
         if not row or row["status"] not in ("running", "paused", "error"):

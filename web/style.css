@@ -190,6 +190,15 @@ dialog:has(#cut-editor){width:min(720px,94vw)}.cut-toolbar,.cut-add,.cut-control
 #dialog .prompt-refs figcaption{white-space:normal;overflow-wrap:anywhere;line-height:1.4}
 .optimization-versions{margin:12px 0;padding:0;border:0}.optimization-versions legend{padding:0;margin-bottom:7px;font-size:12px;color:var(--muted)}
 .optimization-versions>div{display:flex;flex-wrap:wrap;gap:6px;max-height:140px;overflow:auto}
+.segment-group{flex:none;padding:0 12px 0 0;border-right:1px solid var(--line)}
+.segment-group:last-child{padding-right:0;border:0}
+.segment-heading{display:flex;align-items:baseline;gap:9px;padding:2px 0 8px;background:transparent;border:0;color:var(--ink);cursor:pointer}
+.segment-heading small,.segment-plan span{color:var(--muted);font-size:11px}
+.segment-group:has(.shot-card.selected) .segment-heading strong{color:var(--accent)}
+.segment-cards{display:flex;gap:8px}.segment-cards .shot-tile{width:clamp(115px,11vw,195px);flex:none}
+.segment-plan{list-style:none;padding:0;margin:10px 0 14px;max-height:180px;overflow:auto}
+.segment-plan li{display:flex;align-items:baseline;gap:12px;padding:4px 0;font-size:13px}
+.segment-plan span{min-width:58px;font-variant-numeric:tabular-nums}
 .optimization-take{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;border:1px solid var(--line);border-radius:6px;cursor:pointer}
 .optimization-take input{margin:0;accent-color:var(--accent)}
 #dialog:has(.optimization-preview){width:min(840px,calc(100vw - 32px))}

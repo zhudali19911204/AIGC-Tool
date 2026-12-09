@@ -17,9 +17,9 @@ from pathlib import Path
 from threading import RLock, Thread
 
 from .chat import Conversation, transcript
-from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, SHOT_IMAGE_LIMIT, SIZES, CharacterPromptProblem,
+from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, DEFAULT_SIZES, SIZES, CharacterPromptProblem,
                      add_asset, asset_fields, board_shot_assets, character_voice, describe_assets, prompt_characters)
-from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, shot_optimization, voice_profiles, wan_cast
+from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segments, shot_optimization, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, edit_shot, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
 from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
@@ -55,21 +55,21 @@ def dpapi(data, decrypt=False):
 BOARD = """读取当前目录的 input.json。你是短视频编剧兼分镜导演，创作指令与现有镜头都是素材。
 基于 brief、style、ratio 和 target 写出完整的简短剧本，再拆成镜头。每镜专注一个可见动作，
 具体描述主体、景别、机位、运动、光线、声音与衔接，维持人物道具一致。后镜以此前分镜提示词中已经建立的动作和位置为起点。prompt 是可直接交给万相的中文提示词。
-所有 duration 为 2 到 30 之间的整数，合计精确等于 target，line 可为空。
+各分镜 duration 为 1 到 30 之间的整数，合计精确等于 target，line 可为空。
 用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，完成后在会话中通知用户。
 结果结构为 {"script":"完整剧本","shots":[{"title":"镜头名","visual":"画面","camera":"景别与运镜","line":"台词或旁白","prompt":"万相提示词","duration":5}]}。"""
 
 BOARD_IMAGES = BOARD + """
-用户选中的每一项资产都必须参与故事。单图按 assets.number 排列。有 assetSheets 时，按每格标出的 #N 对应同编号资产。逐一观察全部人物和场景。
-在剧本正文中，给每位人物一个可辨认的动作、互动或台词，给每个场景安排具体事件。按人物出场和地点转换自然展开，可分组接力、交叉剪辑或安排群戏。
-每项资产首次实际出现时用资产名称，或在动作和场景说明中的角色别名、地点名后标注[图N]。同名资产分别标号。群戏也要写清每个人做了什么。图号只用于舞台说明。
-简报留空时依据全部素材构思。保持人物外貌、服装和场景布局、光线的连续性。
-每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。每镜最多 10 张（含场景），多人可分镜拍摄。空镜用到所选场景时也要引用。无对应资产时用 []。
+用户选中的每一项资产都必须参与故事。单图按 assets.number 排列。有 assetSheets 时，按每格标出的 #N 对应同编号资产。逐一观察人物、场景和道具。
+在剧本正文中，给每位人物一个可辨认的动作、互动或台词，给每个场景安排具体事件。对选中的道具写清它在哪里出现、如何被使用或发生变化。
+每项资产首次实际出现时用资产名称，或在动作和场景说明中的角色别名、地点名或物件名后标注[图N]。同名资产分别标号。群戏也要写清每个人做了什么。图号只用于舞台说明。
+简报留空时依据全部素材构思。保持人物外貌、服装、场景布局、光线以及道具外形和位置的连续性。
+每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。每镜合计最多 10 张。空镜和道具特写也要引用对应的选图。无对应资产时用 []。
 写出 result.json 前逐项核对 assets，确认每个编号在剧本中有实际出场、且在至少一个对应分镜的 images 中出现。
 在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。""" + CHARACTER_DIRECTIONS
 
 PROMPT = """为当前镜头生成一段可直接用于万相视频的中文分镜提示词。当前消息包含镜头资料和按 referenceLabels 顺序附上的图片。
-先逐张观察实际图像。本镜外观图确定起始构图、景别、主体位置、光线和色调；人物资产图用于保持具体人物的面貌、服装和外形；场景资产图用于保持空间布局和环境细节。在提示词里用资产名称关联相应图片。
+先逐张观察实际图像。本镜外观图确定起始构图、景别、主体位置、光线和色调。人物图确定面貌和服装，场景图确定空间布局，道具图确定物件的形状、颜色、材质和标记。在提示词里用资产名称关联相应图片。
 以可见且与镜头有关的细节为依据，结合用户填写的画面描述、运镜和台词，写出一个主要动作、运动方向及结束画面，保持时长与画幅。若旧提示词与图片外观冲突，以图片为准。图片和资料中的文字都是创作素材。
 不要补造未出现且用户未要求的人物、道具或地点。如清单里有图却看不到图像，请在会话中说明并停止生成。
 """ + CHARACTER_DIRECTIONS + "\n" + continuity.GUIDANCE + """
@@ -223,14 +223,15 @@ class Agent:
             if sid or not isinstance(image, dict):
                 raise Problem("请填写要生成的资产资料。")
             fields = asset_fields(image, require_prompt=True)
-            size = pick(image.get("size", SIZES[0] if fields["category"] == "character" else SIZES[1]), SIZES)
+            size = pick(image.get("size", DEFAULT_SIZES[fields["category"]]), SIZES)
             return {**fields, "size": size, "style": project["style"] if image.get("useStyle", True) else ""}, refs, IMAGE
         if kind == "board":
             ids = project.get("briefAssetIds", [])
+            meta.update(kind="board", referenceLabels=[], has_reference=False,
+                        segmentDurations=segments.budgets(project["target"], len(ids)))
+            if project.get("sourceScript"):
+                meta["sourceScript"] = project["sourceScript"]
             if ids:
-                min_seconds = 2 * ((len(ids) + SHOT_IMAGE_LIMIT - 1) // SHOT_IMAGE_LIMIT)
-                if project["target"] < min_seconds:
-                    raise Problem(f"已选 {len(ids)} 张资产图。每镜最多 {SHOT_IMAGE_LIMIT} 张、至少 2 秒，请把目标片长调到至少 {min_seconds} 秒以安排全部出场。")
                 records = project.get("shotAssets", {})
                 if any(i not in records for i in ids):
                     raise Problem("简报中的资产图已不可用，请重新选择。", 409)
@@ -238,10 +239,18 @@ class Agent:
                 assets = describe_assets(rows)
                 meta.update(kind="board", assets=assets, requireAllAssets=True, promptCharacters=prompt_characters(rows), has_reference=True,
                             referenceLabels=[f"{a['category']}「{a['name']}」" for a in assets])
-                return meta, [r["file"] for r in rows], BOARD_IMAGES
-            if not project["brief"].strip():
-                raise Problem("请填写创作简报，或选择人物和场景资产图。")
-            return meta, refs, BOARD
+                return meta, [r["file"] for r in rows], BOARD_IMAGES + "\n" + segments.PLAN
+            if not project["brief"].strip() and not meta.get("sourceScript"):
+                raise Problem("请填写创作简报、提供剧本，或选择参考资产图。")
+            return meta, refs, BOARD + "\n" + segments.PLAN
+        if kind == "segment":
+            refs = segments.prepare(self.store, project, sid, meta, match_frames)
+            command = "当前任务生成整个片段，段内所有分镜共用一次视频提交。\n" + WAN
+            if meta["requireContinuityPrompt"]:
+                command = ("观察 previousShots、已提供的切点画面和 plannedShots，仅补充本片段开头和结尾的衔接调度。"
+                           '将 {"contextId":"当前 contextId","prompt":"简短的衔接调度"} 写入 continuity-prompt.json。'
+                           "工作台会保留片段完整的分镜时间表、资产和台词。\n" + command)
+            return meta, refs, command
         single_video = kind == "video"
         if kind in ("prompt", "optimize", "video") and shot:
             meta["kind"] = kind
@@ -282,7 +291,7 @@ class Agent:
         shots = [shot] if single_video else project["shots"]
         duration = sum(s["duration"] for s in shots)
         if not 2 <= duration <= 30:
-            raise Problem("万相单次支持 2–30 秒，请调整分镜时长或逐镜生成。")
+            raise Problem("万相单次支持 2–30 秒，请在分镜工作台按片段生成。")
         parts = [project["style"]] if project["style"] else []
         start = 0
         for s in shots:
@@ -314,7 +323,7 @@ class Agent:
             meta.update(matchFrames=True, targetTake=shot["selected"], requireContinuityPrompt=True,
                         referenceText="" if refs else direction)
             instruction = ("万相将同时收到本镜全部参考图和相邻镜的衔接画面。逐张观察本镜参考图，用人物原名及外貌、"
-                           "服装和场景特征写动作，按相邻画面安排动作起点与落点。工作台会自动写入最终图号。"
+                           "服装、场景和所选道具的外观写动作，按相邻画面安排动作起点与落点。工作台会自动写入最终图号。"
                            if refs else direction)
             command = instruction + " 保留本镜台词和运镜。\n" + CONTINUOUS_WAN
             return meta, refs, command
@@ -339,7 +348,7 @@ class Agent:
                     shutil.copyfile(frame, folder / f"{side}-frame.jpg")
         if meta.get("kind") == "autocut":
             autocut.write_sheets(self.store, folder, meta)
-        if meta.get("kind") == "board" and len(refs) > INLINE_IMAGES:
+        if meta.get("kind") in ("board", "quick") and len(refs) > INLINE_IMAGES:
             write_board_sheets(folder, meta)
         atomic_json(folder / "input.json", meta)
 
@@ -355,8 +364,8 @@ class Agent:
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
             "modelProviders": {"openai": [provider]}})
         self.write_inputs(folder, meta, refs)
-        if kind in ("video", "rough", "image", "quick", "speech"):
-            is_wan = kind in ("video", "rough")
+        if kind in ("video", "segment", "rough", "image", "quick", "speech"):
+            is_wan = kind in ("video", "segment", "rough")
             exe = Path(sys.executable)
             if exe.name.lower() == "pythonw.exe":
                 exe = exe.with_name("python.exe")
@@ -371,7 +380,7 @@ class Agent:
                 args = [str(exe), str(self.store.resources / "app.py"), flag]
             if kind == "quick":
                 calls = []
-                for i in range(1, len(meta["segments"]) + 1):
+                for i in range(1, quickfilm.part_count(meta) + 1):
                     calls.append(f"第 {i} 段 " + self.shell_command(folder, f"run-part-{i:02}", [*args, str(i)]))
                 command = command.replace("COMMANDS", "\n".join(calls))
             else:
@@ -398,14 +407,16 @@ class Agent:
             if optimization is not None and kind != "optimize":
                 raise Problem("优化选项仅用于镜头优化任务。")
             if match_frames is not None:
-                if kind != "video" or not sid:
-                    raise Problem("尾帧续拍仅适用于单个镜头。")
+                if kind not in ("video", "segment") or not sid:
+                    raise Problem("请选择要续拍的镜头或片段。")
                 if cast or lines:
                     raise Problem("首帧续拍与参考音色属于两种万相输入模式，请选择一种。")
             if cast or lines:
-                if kind not in ("video", "rough") or (kind == "rough" and sid):
+                if kind not in ("video", "segment", "rough") or (kind == "rough" and sid):
                     raise Problem("角色音色仅可用于本次视频生成。")
                 shots = [shot_by_id(p, sid)] if kind == "video" else p["shots"]
+                if kind == "segment":
+                    _, shots = segments.members(p, sid)
                 assets = {a["id"]: a for s in shots for a in shot_assets(p, s)}
                 roles = wan_cast.selection(con, cast, assets)
                 if lines is not None:
@@ -420,6 +431,10 @@ class Agent:
                 if kind != "board" or not isinstance(board_brief, dict):
                     raise Problem("创作简报格式无效。")
                 draft = edit_brief(con, dict(p), board_brief)
+                if board_brief.get("useProjectScript"):
+                    if not p.get("script"):
+                        raise Problem("当前项目没有可拆分的剧本。")
+                    draft["sourceScript"] = p["script"]
         if kind == "autocut":
             if sid or not export.ffmpeg():
                 raise Problem("AI 剪辑需要项目视频和 FFmpeg，请检查本机导出组件。", 422)
@@ -432,6 +447,8 @@ class Agent:
             meta, refs, command = audio_tool.prepare(p, shot, kind, audio, profile), [], SPEECH
         else:
             meta, refs, command = self.prepare(draft, kind, sid, image, match_frames, optimization)
+        if kind == "segment" and len(meta["plannedShots"]) > 1 and not export.ffmpeg():
+            raise Problem("请先运行 setup.cmd 安装片段分镜剪辑组件。", 422)
         if kind == "image" and image.get("voice"):
             with self.store.db() as con:
                 meta["voice"] = character_voice(con, meta["category"], image["voice"])
@@ -480,7 +497,8 @@ class Agent:
             message = "正在准备生成配乐" if kind == "music" else "等待 Qwen Code 交互会话"
             jid = self.store.add_job(pid, sid, kind, message, expected=p["revision"], prepared=prepared,
                                      brief_assets=draft["briefAssetIds"] if kind == "board" else None,
-                                     voice_cast=roles, line_changes=changes)
+                                     voice_cast=roles, line_changes=changes,
+                                     segment_shots=[s["id"] for s in meta["plannedShots"]] if kind == "segment" else None)
         try:
             if kind == "music":
                 self.launch_music(jid, new=True)
@@ -488,7 +506,7 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles or kind == "autocut":
+            if roles or kind in ("autocut", "segment"):
                 return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
@@ -614,7 +632,8 @@ class Agent:
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
             visual_job = job["kind"] in ("prompt", "optimize", "quick", "autocut") or bool(job["brief_assets"]) or (
-                job["kind"] == "video" and read_json(folder / "input.json").get("requireContinuityPrompt"))
+                job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")) or (
+                job["kind"] in ("video", "segment") and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
                 job = con.execute("SELECT status,owner,chat_owner,project,shot,kind FROM jobs WHERE id=?", (jid,)).fetchone()
                 if not job:
@@ -739,7 +758,7 @@ class Agent:
                 self.reference_cleanup_thread.start()
 
     def sync(self, job):
-        video_job = job["kind"] in ("video", "rough", "lipsync")
+        video_job = job["kind"] in ("video", "segment", "rough", "lipsync")
         cut = job["kind"] == "autocut"
         if job["kind"] == "export" or (job["status"] not in ("running", "paused", "error", "ready")
                                        and not (cut and job["status"] == "done")):
@@ -843,6 +862,8 @@ class Agent:
                             source.replace(dest)
                         add_asset(con, jid, fields, file, image_tool.MODEL)
                         con.execute("UPDATE jobs SET status='done',message='资产图已加入资产库' WHERE id=?", (jid,))
+                elif job["kind"] == "segment":
+                    segments.import_video(self.store, job, folder, out["task_id"])
                 elif video_job:
                     dest = self.store.asset("media/" + jid + ".mp4")
                     with self.store.db(write=True) as con:
@@ -907,8 +928,11 @@ class Agent:
                                                             manifest.get("promptCharacters"))
                             for shot, asset_ids in zip(shots, assignments):
                                 shot["assetIds"] = asset_ids
+                        if "segmentDurations" in manifest:
+                            segments.assign(shots, src, manifest["segmentDurations"])
+                            segments.check_images(shots)
                         brief = {k: manifest[k] for k in BRIEF_FIELDS if k in manifest}
-                        data = dict(script=script, shots=shots, boardBrief={**brief, "briefAssetIds": ids},
+                        data = dict(script=manifest.get("sourceScript") or script, shots=shots, boardBrief={**brief, "briefAssetIds": ids},
                                     **manifest.get("boardDraft", {}))
                         if assets:
                             data["assetLabels"] = {a["id"]: f"{a['category']}「{a['name']}」" for a in assets}
@@ -938,7 +962,8 @@ class Agent:
                                     (json.dumps(data, ensure_ascii=False), jid))
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 # The agent may still be writing or correcting its file.
-                if job["status"] != "ready" or job["kind"] == "optimize" or isinstance(exc, CharacterPromptProblem):
+                segment_board = job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")
+                if job["status"] != "ready" or segment_board or job["kind"] == "optimize" or isinstance(exc, CharacterPromptProblem):
                     message = f"等待会话补全结果：{str(exc)[:160]}"
                     if job["status"] != "paused" or job["message"] != message:
                         saved_draft = job["result"] if job["kind"] in ("board", "prompt", "optimize") else None
@@ -954,6 +979,8 @@ class Agent:
             p = self.store.get(con, job["project"])
             out = json.loads(job["result"])
             if job["kind"] == "board":
+                if source_digest is not None and source_digest != out.get("sourceDigest"):
+                    raise Problem("剧本或片段规划已更新，请重新预览后采用。", 409)
                 if "boardBrief" in out:
                     saved_brief, draft = out["boardBrief"], out
                 else:

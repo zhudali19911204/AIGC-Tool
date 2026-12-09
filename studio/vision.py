@@ -113,7 +113,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         return parts
     names, labels = data["refs"], data["referenceLabels"]
     board = data.get("kind") == "board"
-    if len(names) != len(labels) or (not board and len(names) > INLINE_IMAGES) or bool(names) != data["has_reference"]:
+    planning = board or data.get("kind") in ("quick", "quick-part")
+    if len(names) != len(labels) or (not planning and len(names) > INLINE_IMAGES) or bool(names) != data["has_reference"]:
         raise Problem("任务的参考图清单不完整，请从当前镜头重新生成。", 409)
     history = data.get("previousShots", [])
     versions = data.get("versionReferences", [])
@@ -124,9 +125,11 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if (names or videos or neighbors) and not can_send_images:
         raise Problem("当前 Qwen Code 未提供图片输入能力，请更新 Qwen Code 后继续本任务。", 422)
     if board:
-        fields = ("assets", "target")
+        fields = ("assets", "target") if "assets" in data else ("target",)
     elif data.get("kind") in ("quick", "quick-part"):
-        fields = ("assets", "segments", "target")
+        fields = ("assets", "target")
+    elif data.get("kind") == "segment":
+        fields = ("segmentNumber", "duration", "plannedShots")
     elif data.get("kind") == "optimize":
         fields = ("shot", "optimization", "script")
     else:
@@ -135,7 +138,7 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if "shot" in context and data.get("promptCharacters"):
         context["shot"]["characterNames"] = list(data["promptCharacters"].values())
     sheets = []
-    if board and len(names) > INLINE_IMAGES:
+    if planning and len(names) > INLINE_IMAGES:
         sheets = board_sheet_groups(len(names))
         if sheets != data.get("assetSheets") or [a["number"] for a in data["assets"]] != list(range(1, len(names)+1)):
             raise Problem("剧本资产图表与所选清单不一致，请重新生成剧本。", 409)
@@ -153,6 +156,10 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["kind"] = data["kind"]
     if data.get("voiceCast"):
         context["voiceCast"] = [{k: r[k] for k in ("assetId", "speaker", "image") if k in r} for r in data["voiceCast"]]
+        if "segmentDurations" in data and data.get("kind") == "quick":
+            voices = list(dict.fromkeys(r["voice"] for r in data["voiceCast"]))
+            for entry, role in zip(context["voiceCast"], data["voiceCast"]):
+                entry["voiceGroup"] = voices.index(role["voice"]) + 1
         if data.get("voiceLines"):
             context["voiceLines"] = data["voiceLines"]
     if "previousShots" in data:
@@ -168,10 +175,12 @@ def prompt_attachments(folder, can_send_images, manifest=None):
                                      for side, src in neighbors.items() if src}
         context["frameLayout"] = "画面表之后，依次附上清单中已有的 previous（前镜尾帧）和 next（后镜首帧）。"
         if data.get("matchFrames") and names:
-            context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。用真实人物和场景名称写动作，由工作台按最终提交顺序补充图号。"
-    for key in ("contextId", "part", "plannedShots"):
+            context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。按资产名称写明人物、地点及使用的道具，由工作台按最终提交顺序补充图号。"
+    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript"):
         if key in data:
             context[key] = data[key]
+    if data.get("kind") == "segment":
+        context["plannedShots"] = [{k:v for k,v in row.items() if k != "baseDubbing"} for row in data["plannedShots"]]
     parts = [{"type": "resource", "resource": {"uri": manifest.as_uri(), "mimeType": "text/plain",
               "text": json.dumps(context, ensure_ascii=False)}}]
     for i, (name, label) in enumerate(zip(names, labels), 1):

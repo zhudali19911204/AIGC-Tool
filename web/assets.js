@@ -1,14 +1,17 @@
 import {voiceOptions} from "./casting.js";
 
-const categories = {character:"人物", scene:"场景"};
+export const assetCategories = {character:"人物", scene:"场景", prop:"道具"};
 const sizes = {"1024*1536":"竖幅 · 1024 × 1536", "1536*1024":"横幅 · 1536 × 1024", "1024*1024":"方形 · 1024 × 1024"};
+const defaultSizes = {character:"1024*1536", scene:"1536*1024", prop:"1024*1024"};
 const $ = selector => document.querySelector(selector);
+const categoryOptions = selected => Object.entries(assetCategories).map(([key,name])=>
+  `<option value="${key}"${key===selected?" selected":""}>${name}</option>`).join("");
 
 export function createLibrary({api, esc, url, button, field, modal, close, toast, fail, project, shot, cfg, updateProject, generate}) {
   let images = [], profiles = [], category = "", picker = null;
   let requestNumber = 0;
   const byId = id => images.find(a => a.id === id);
-  const label = a => categories[a.category];
+  const label = a => assetCategories[a.category];
   const imageTag = (a, lazy=false) => `<img src="${url(a.file)}" alt="${esc(a.name)}"${lazy?' loading="lazy"':""}>`;
 
   async function refresh() {
@@ -55,15 +58,15 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   }
 
   function fields(mode, a = {}) {
-    const type = a.category || (category==="scene"?"scene":"character");
+    const type = a.category || (Object.hasOwn(assetCategories,category)?category:"character");
     const owner = mode==="generate" ? ` data-project="${esc(project().id)}"` : "";
     const form = `<form id="asset-form" class="asset-form"${owner}>
-      ${field("类别",`<select name="category">${Object.entries(categories).map(([k,v])=>`<option value="${k}" ${k===type?"selected":""}>${v}</option>`).join("")}</select>`)}
-      ${field("资产名称",`<input name="name" required maxlength="120" value="${esc(a.name||"")}" placeholder="如：女主阿晴、雨后街角">`)}
-      <div data-character-voice ${type!=="character"?"hidden":""}>${field("人物默认音色",`<select name="voice">${voiceOptions(profiles,cfg().speechVoices,esc,a.voice)}</select>`)}</div>
+      ${field("类别",`<select name="category">${categoryOptions(type)}</select>`)}
+      ${field("资产名称",`<input name="name" required maxlength="120" value="${esc(a.name||"")}" placeholder="如：阿晴、雨后街角、铜怀表">`)}
+      <div data-character-voice ${type!=="character"?"hidden":""}>${field("人物默认音色",`<select name="voice"${type==="character"?"":" disabled"}>${voiceOptions(profiles,cfg().speechVoices,esc,a.voice)}</select>`)}</div>
       ${mode==="upload"?field("图片文件",'<input name="file" required type="file" accept="image/jpeg,image/png,image/webp">'):""}
-      ${field(mode==="generate"?"画面描述":"资产描述",`<textarea name="prompt" rows="4" maxlength="8000" ${mode==="generate"?"required":""} placeholder="描述人物外貌、服装，或场景布局、光线和风格">${esc(a.prompt||"")}</textarea>`)}
-      ${mode==="generate"?field("图片尺寸",`<select name="size">${Object.entries(sizes).map(([k,v])=>`<option value="${k}" ${k===(type==="scene"?"1536*1024":"1024*1536")?"selected":""}>${v}</option>`).join("")}</select>`):""}
+      ${field(mode==="generate"?"画面描述":"资产描述",`<textarea name="prompt" rows="4" maxlength="8000" ${mode==="generate"?"required":""} placeholder="描述人物的衣着、场景的光线或道具的外形与材质">${esc(a.prompt||"")}</textarea>`)}
+      ${mode==="generate"?field("图片尺寸",`<select name="size">${Object.entries(sizes).map(([k,v])=>`<option value="${k}" ${k===defaultSizes[type]?"selected":""}>${v}</option>`).join("")}</select>`):""}
       ${mode==="generate"&&project().style?`<label class="check"><input type="checkbox" name="useStyle" checked>沿用项目风格 · ${esc(project().style)}</label>`:""}
       </form>${mode==="generate"?'<p class="hint">qwen-image-3.0-pro · 生成 1 张 PNG，使用当前百炼套餐额度。</p>':""}`;
     const titles = {generate:"生成资产图", upload:"导入资产图", edit:"编辑资产"};
@@ -89,7 +92,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     const attached = linked(s);
     const rows = attached.map((a,i)=>`<div class="linked-asset">${imageTag(a)}<span><small>图${i+1+(s.reference?1:0)} · ${label(a)}</small>${esc(a.name)}</span>
       <button class="text-btn" data-do="asset-unlink" data-id="${a.id}" aria-label="移除${esc(a.name)}">移除</button></div>`).join("");
-    return `<div class="field-title"><span>分镜资产图</span><button class="text-btn" data-do="asset-pick">选择资产图</button></div>${rows||'<div class="secondary">可同时引用人物和场景。</div>'}`;
+    return `<div class="field-title"><span>分镜资产图</span><button class="text-btn" data-do="asset-pick">选择资产图</button></div>${rows||'<div class="secondary">可同时引用人物、场景和道具。</div>'}`;
   }
 
   function setBriefAssets(form,ids) {
@@ -99,8 +102,8 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       return `<div class="linked-asset">${a?imageTag(a):""}<span><small>图${i+1}${a?" · "+label(a):""}${a?.archived?" · 已归档":""}</small>${esc(a?.name||"素材已移除")}</span>
         <button type="button" class="text-btn" data-do="asset-brief-remove" data-id="${esc(id)}" aria-label="移除${esc(a?.name||"资产图")}">移除</button></div>`;
     }).join("");
-    form.querySelector(".brief-assets").innerHTML=`<div class="field-title"><span>人物与场景资产图 <small>${ids.length} 张</small></span>
-      ${button("asset-brief-pick","选择资产图","subtle","image")}</div>${cards?`<div class="brief-asset-grid">${cards}</div>`:'<div class="secondary">从资产库选择或导入图片，每位选中的人物和每个场景都会编入剧本与分镜。</div>'}`;
+    form.querySelector(".brief-assets").innerHTML=`<div class="field-title"><span>人物、场景与道具资产图 <small>${ids.length} 张</small></span>
+      ${button("asset-brief-pick","选择资产图","subtle","image")}</div>${cards?`<div class="brief-asset-grid">${cards}</div>`:'<div class="secondary">从资产库选择或导入图片，选中的素材都会编入剧本与分镜。</div>'}`;
   }
 
   function appearances(draft) {
@@ -145,11 +148,11 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     const available=ids.filter(id=>{const a=byId(id);return a&&(!a.archived||original.includes(id));});
     picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max:form?null:(s.reference?9:10)};
     const missing=available.length!==ids.length?'<p class="hint">部分素材已被移除或归档，请核对本次选择。</p>':"";
-    const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(categories).map(([k,v])=>
+    const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(assetCategories).map(([k,v])=>
       button("asset-picker-import","导入"+v+"图","subtle","plus",`data-category="${k}"`)).join("")}
       <input id="picker-file" type="file" multiple hidden accept="image/jpeg,image/png,image/webp"></div>`:"";
-    modal(form?"选择剧本参考资产":"选择分镜资产图",`<div class="library-search"><input id="picker-search" type="search" aria-label="查找资产" placeholder="搜索人物或场景">
-      <select id="picker-category" aria-label="资产类别"><option value="">全部类别</option><option value="character">人物</option><option value="scene">场景</option></select>
+    modal(form?"选择剧本参考资产":"选择分镜资产图",`<div class="library-search"><input id="picker-search" type="search" aria-label="查找资产" placeholder="搜索人物、场景或道具">
+      <select id="picker-category" aria-label="资产类别"><option value="">全部类别</option>${categoryOptions("")}</select>
       <span class="hint" id="picker-count" aria-live="polite"></span></div>${missing}<div id="picker-grid" class="picker-grid"></div>${imports}`,
       button("close","取消","light")+button("asset-apply",form?"加入简报":"应用到镜头","accent","check"));
     pickerGrid();
@@ -167,7 +170,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
       for(const file of files) {
         const data=new FormData();
         data.set("file",file);data.set("category",type);
-        data.set("name",file.name.replace(/\.[^.]+$/,"").slice(0,120)||categories[type]);
+        data.set("name",file.name.replace(/\.[^.]+$/,"").slice(0,120)||assetCategories[type]);
         const a=await api("/api/assets","POST",data);
         requestNumber++;
         if(!byId(a.id))images.unshift(a);
@@ -264,7 +267,8 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     }
     if(el.matches("#asset-form [name=category]")){
       $("#asset-form [data-character-voice]").hidden=el.value!=="character";
-      if($("#asset-form [name=size]"))$("#asset-form [name=size]").value=el.value==="scene"?"1536*1024":"1024*1536";
+      el.form.elements.voice.disabled=el.value!=="character";
+      if(el.form.elements.size)el.form.elements.size.value=defaultSizes[el.value];
     }
     if(el.matches("#asset-form [type=file]") && el.files[0] && !$("#asset-form [name=name]").value.trim())
       $("#asset-form [name=name]").value=el.files[0].name.replace(/\.[^.]+$/,"").slice(0,120);

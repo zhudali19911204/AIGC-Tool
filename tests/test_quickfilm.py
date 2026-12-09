@@ -46,10 +46,11 @@ class QuickFilmTests(unittest.TestCase):
 
     def board(self, folder):
         meta = quickfilm.read(folder / "input.json")
-        count = sum(map(len, meta["segments"]))
+        timings = meta.get("segments", [[6, 5, 5], [5, 5, 5]])
+        schedule = [(n,d) for n, items in enumerate(timings,1) for d in items]
         return {"script": "小梅走进庭院拜年。", "shots":[
             {"title": f"镜头 {i+1}", "prompt": "小梅走入画面。", "line": f"祝福{i+1}",
-             "images": [2,1] if i % 2 == 0 else [1]} for i in range(count)]}
+             "segment":n, "duration":d, "images": [2,1] if i % 2 == 0 else [1]} for i,(n,d) in enumerate(schedule)]}
 
     def test_isolated_start_upload_references_and_retries(self):
         self.assertEqual(self.client.post("/api/quick-films", json=self.spec).status_code, 403)
@@ -61,7 +62,7 @@ class QuickFilmTests(unittest.TestCase):
         self.assertEqual(len(self.store.read(original)["shots"]), 4)
         folder = self.root / "runs" / result["id"]
         meta = quickfilm.read(folder / "input.json")
-        self.assertEqual(meta["segments"], [[6],[5],[5],[5],[5],[5]])
+        self.assertEqual(meta["segmentDurations"], [16,15])
         self.assertEqual([a["name"] for a in meta["assets"]], ["小梅","庭院"])
         blocks = prompt_attachments(folder, True)
         self.assertEqual([b["type"] for b in blocks], ["resource","image","image"])
@@ -91,6 +92,53 @@ class QuickFilmTests(unittest.TestCase):
         quickfilm.progress(folder, "正在剪出镜头 1 / 6")
         self.assertEqual(self.client.get(jobs_url).json[0]["message"], "正在剪出镜头 1 / 6")
 
+    def test_fifteen_seconds_three_planned_shots_one_wan_command(self):
+        self.spec["target"] = 15
+        result, _ = self.start()
+        folder = self.root / "runs" / result["id"]
+        command = (folder/".qwen/commands/studio-task.md").read_text("utf8")
+        self.assertNotIn("run-part-02", command)
+        raw = {"script":"小梅在庭院中拜年。", "shots":[
+            {"duration":d, "segment":1, "prompt":"小梅挥手。", "images":[1,2]} for d in (3,7,5)]}
+        wan_tool.atomic_json(folder/"board.json", raw)
+        with patch.object(wan_tool,"run") as run, patch.object(quickfilm,"finish"):
+            self.assertEqual(quickfilm.main(folder,1),0)
+            run.assert_called_once_with(folder/"part-01")
+        req = quickfilm.read(folder/"part-01/input.json")
+        self.assertEqual(req["duration"],15)
+        self.assertIn("第3镜[10-15秒]",req["prompt"])
+
+    def test_many_script_assets_are_planned_together_and_submitted_per_segment(self):
+        materials = [("scene",f"场景{i}") for i in range(8)] + [("prop","红灯笼")]
+        for category, name in materials:
+            stream = BytesIO()
+            Image.new("RGB", (72, 64), "green").save(stream, "PNG")
+            stream.seek(0)
+            asset = self.client.post("/api/assets", headers=self.headers,
+                data={"category":category,"name":name,"file":(stream,"素材.png")})
+            self.assertEqual(asset.status_code,201)
+            self.ids.append(asset.json["id"])
+        self.spec["target"] = 15
+        job, _ = self.start()
+        folder = self.root / "runs" / job["id"]
+        meta = quickfilm.read(folder / "input.json")
+        self.assertEqual(meta["segmentDurations"], [8,7])
+        context = json.loads(prompt_attachments(folder,True)[0]["resource"]["text"])
+        self.assertEqual([n for page in context["assetSheets"] for n in page], list(range(1,12)))
+        self.assertEqual(context["assets"][-1]["category"], "道具")
+        raw = {"script":"小梅穿过庭院和八个场景，点亮红灯笼。","shots":[
+            {"segment":1,"duration":2,"prompt":"小梅进入庭院。","images":[1,2]},
+            {"segment":1,"duration":6,"prompt":"视野展开。","images":list(range(3,11))},
+            {"segment":2,"duration":7,"prompt":"天色变暗，红灯笼亮起。","images":[11]}]}
+        project = quickfilm.storyboard(meta,raw,job["id"])
+        requests = quickfilm.requests_for(meta,project)
+        self.assertEqual([len(req["refs"]) for req in requests], [10,1])
+        self.assertEqual(requests[1]["refs"], ["ref-11.jpg"])
+        self.assertIn("道具「红灯笼」参照图1", requests[1]["prompt"])
+        raw["shots"][1]["images"].append(11)
+        with self.assertRaisesRegex(Problem, "片段 1"):
+            quickfilm.storyboard(meta,raw,job["id"])
+
     def test_plan_is_validated_before_paid_video_and_pins_selection(self):
         result, _ = self.start()
         folder = self.root / "runs" / result["id"]
@@ -105,7 +153,8 @@ class QuickFilmTests(unittest.TestCase):
         raw["shots"][0]["images"] = [2,1]
         p = quickfilm.storyboard(meta, raw, result["id"])
         reqs = quickfilm.requests_for(meta, p)
-        self.assertEqual([r["duration"] for r in reqs], [6,5,5,5,5,5])
+        self.assertEqual([r["duration"] for r in reqs], [16,15])
+        self.assertIn("第3镜[11-16秒]", reqs[0]["prompt"])
         self.assertEqual(reqs[0]["refs"], ["ref-2.jpg","ref-1.jpg"])
         self.assertIn("场景「庭院」参照图1", reqs[0]["prompt"])
         raw["shots"] = raw["shots"][:-1]
@@ -135,6 +184,7 @@ class QuickFilmTests(unittest.TestCase):
         folder = self.root / "runs" / result["id"]
         meta = quickfilm.read(folder / "input.json")
         meta.pop("continuity")
+        meta.pop("segmentDurations")
         meta["segments"] = [[6,5,5],[5,5,5]]
         wan_tool.atomic_json(folder / "input.json", meta)
         wan_tool.atomic_json(folder / "locked-board.json", self.board(folder))
@@ -148,7 +198,7 @@ class QuickFilmTests(unittest.TestCase):
             self.assertEqual(len(req["shotPrompts"]), 3)
 
     @unittest.skipUnless(export.ffmpeg(), "需要 FFmpeg")
-    def test_sequential_shots_resume_and_export_a_real_editable_film(self):
+    def test_two_multishot_segments_resume_and_export_a_real_editable_film(self):
         result, _ = self.start()
         folder = self.root / "runs" / result["id"]
         wan_tool.atomic_json(folder / "board.json", self.board(folder))
@@ -183,33 +233,28 @@ class QuickFilmTests(unittest.TestCase):
             # A resumed command and an interrupted final assembly reuse the same paid tasks.
             self.assertEqual(quickfilm.main(folder, 1), 0)
             self.assertEqual(quickfilm.main(folder, 2), 1)
-            self.assertEqual(submissions, [6])
-            previous = "小梅走入画面。"
-            for number in range(2,7):
-                stage = folder / f"part-{number:02}"
-                context = quickfilm.read(stage / "continuity.json")
-                blocks = prompt_attachments(folder, True, stage / "continuity.json")
-                session._response("session/prompt", {"result":{"stopReason":"end_turn"}})
-                delivered = json.loads(proc.stdin.getvalue().splitlines()[-1])["params"]["prompt"]
-                self.assertEqual(delivered[1:], blocks)
-                self.assertEqual(json.loads(delivered[1]["resource"]["text"])["part"], number)
-                self.assertEqual(len(context["previousShots"]), number-1)
-                self.assertEqual(context["previousShots"][-1]["prompt"], previous)
-                self.assertEqual(blocks[-1]["mimeType"], "image/jpeg")
-                self.assertEqual(len(context["plannedShots"]), 1)
-                if number == 2:
-                    wan_tool.atomic_json(stage/"directions.json",{"contextId":context["contextId"],"prompts":[
-                        {"id": context["plannedShots"][0]["id"],"prompt":"她转过身来。"}]})
-                    self.assertEqual(quickfilm.main(folder,number),1)
-                    self.assertEqual(submissions,[6])
-                previous = f"承接庭院结尾，第{number}镜小梅继续动作。"
-                prompts = [{"id":context["plannedShots"][0]["id"], "prompt":previous}]
-                wan_tool.atomic_json(stage / "directions.json", {"contextId": context["contextId"], "prompts": prompts})
-                if number == 6:
-                    with patch.object(export, "compose", side_effect=OSError("interrupted")):
-                        self.assertEqual(quickfilm.main(folder, number), 1)
-                self.assertEqual(quickfilm.main(folder, number), 0)
-            self.assertEqual(submissions, [6,5,5,5,5,5])
+            self.assertEqual(submissions, [16])
+            stage = folder / "part-02"
+            context = quickfilm.read(stage / "continuity.json")
+            blocks = prompt_attachments(folder, True, stage / "continuity.json")
+            session._response("session/prompt", {"result":{"stopReason":"end_turn"}})
+            delivered = json.loads(proc.stdin.getvalue().splitlines()[-1])["params"]["prompt"]
+            self.assertEqual(delivered[1:], blocks)
+            self.assertEqual(json.loads(delivered[1]["resource"]["text"])["part"], 2)
+            self.assertEqual(len(context["previousShots"]), 3)
+            self.assertEqual(context["previousShots"][-1]["prompt"], "小梅走入画面。")
+            self.assertEqual(blocks[-1]["mimeType"], "image/jpeg")
+            self.assertEqual(len(context["plannedShots"]), 3)
+            wan_tool.atomic_json(stage/"directions.json",{"contextId":context["contextId"],"prompts":[
+                {"id":s["id"], "prompt":"她转过身来。"} for s in context["plannedShots"]]})
+            self.assertEqual(quickfilm.main(folder,2),1)
+            self.assertEqual(submissions,[16])
+            prompts = [{"id":s["id"], "prompt":"承接庭院结尾，小梅继续动作。"} for s in context["plannedShots"]]
+            wan_tool.atomic_json(stage / "directions.json", {"contextId": context["contextId"], "prompts": prompts})
+            with patch.object(export, "compose", side_effect=OSError("interrupted")):
+                self.assertEqual(quickfilm.main(folder, 2), 1)
+            self.assertEqual(quickfilm.main(folder, 2), 0)
+            self.assertEqual(submissions, [16,15])
         for _ in range(2):
             jobs = self.client.get(f"/api/projects/{result['project']}/jobs").json
             self.assertEqual(jobs[0]["status"],"done",jobs[0]["message"])
@@ -218,6 +263,9 @@ class QuickFilmTests(unittest.TestCase):
         self.assertEqual(p["shots"][-1]["takes"][0]["prompt"], prompts[0]["prompt"])
         self.assertEqual(len(p["shots"]),6)
         self.assertTrue(all(len(s["takes"])==1 and s["selected"] and s["assetIds"] for s in p["shots"]))
+        originals = {s["takes"][0]["segmentFile"] for s in p["shots"]}
+        self.assertEqual(len(originals),2)
+        self.assertTrue(all(self.store.asset(key).is_file() for key in originals))
         self.assertEqual(sum(s["duration"] for s in p["shots"]),31)
         prefix = "/api/exports/"+result["id"]+"/"
         with self.client.get(prefix+"subtitles.srt") as srt:

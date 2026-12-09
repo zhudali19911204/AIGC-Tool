@@ -1,7 +1,7 @@
 import {mountCasting} from "./casting.js";
+import {assetCategories} from "./assets.js";
 
 const $ = selector => document.querySelector(selector);
-const types = {character:"人物", scene:"场景"};
 const draftKey = "studio-quick-film-v1";
 
 export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg, openJob}) {
@@ -40,19 +40,25 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
   function controls() {
     const time = Number(form.elements.target.value);
     const valid = Number.isInteger(time) && time >= 2 && time <= 600;
-    const shots = Math.max(1, Math.floor((time + 2) / 5));
-    $("#quick-estimate").textContent = draft.job ? "打开本次制作可查看镜头进度。" : valid
-      ? `${shots} 个镜头 · ${shots} 次万相视频生成 · 逐镜衔接后合成 MP4` : "请选择 2 至 600 秒的整数时长。";
-    $("#quick-count").textContent = `已选 ${draft.assetIds.length} / 10 张`;
+    const roles = draft.submittedCast || readCast();
+    const shared = new Set(roles.filter(r=>!r.assetId).map(r=>r.voice));
+    const separate = new Set(roles.map(r=>r.voice).filter(v=>!shared.has(v)));
+    const slots = 5 - shared.size;
+    const parts = Math.max(Math.ceil(time / 30), Math.ceil(draft.assetIds.length / 10), Math.ceil(separate.size / Math.max(1,slots)));
+    const voiceIssue = slots<0 || (!slots&&separate.size) ? "画外音占满了每段的音色参考位，请减少指定音色。" :
+      (valid&&parts*2>time ? `这些素材至少需要 ${parts} 个片段，请将时长增加到 ${parts*2} 秒或减少素材。` : "");
+    $("#quick-estimate").textContent = draft.job ? "打开本次制作可查看片段进度。" : voiceIssue ||
+      (valid ? `${parts} 个片段 · ${parts} 次万相视频生成 · AI 规划段内分镜后合成 MP4` : "请选择 2 至 600 秒的整数时长。");
+    $("#quick-count").textContent = `已选 ${draft.assetIds.length} 张`;
     $("#quick-start-label").textContent = draft.job ? "打开本次制作" : "一键生成完整视频";
     $('[data-do="quick-again"]').hidden = !draft.job;
-    $('[data-do="quick-start"]').disabled = busy || !!refreshing || !draft.assetIds.length;
+    $('[data-do="quick-start"]').disabled = busy || !!refreshing || !draft.assetIds.length || (!draft.job&&!!voiceIssue);
     form.querySelectorAll("input,textarea,select,#quick-cast button").forEach(el => {el.disabled = busy;});
     $("#quick-view").querySelectorAll('[data-do]:not([data-do="quick-start"]),input[type=file]').forEach(el => {el.disabled = busy;});
   }
 
   function materials() {
-    $("#quick-groups").innerHTML = Object.entries(types).map(([type, label]) => {
+    $("#quick-groups").innerHTML = Object.entries(assetCategories).map(([type, label]) => {
       const selected = draft.assetIds.map(id=>images.find(a=>a.id===id)).filter(a=>a?.category===type);
       const cards = selected.map(a => `<figure class="quick-asset">${picture(a)}<figcaption>${esc(a.name)}</figcaption>
         <button type="button" class="quick-remove" data-do="quick-remove" data-id="${a.id}" aria-label="移除${esc(a.name)}">×</button></figure>`).join("");
@@ -93,7 +99,6 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
 
   async function upload(type, files) {
     if (!files.length || busy) return;
-    if (draft.assetIds.length + files.length > 10) throw Error("人物和场景合计最多可选 10 张。");
     busy = true; controls();
     try {
       for (const [i,file] of files.entries()) {
@@ -101,11 +106,11 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
         const data = new FormData();
         data.set("file", file);
         data.set("category", type);
-        data.set("name", file.name.replace(/\.[^.]+$/, "").slice(0,120) || types[type]);
+        data.set("name", file.name.replace(/\.[^.]+$/, "").slice(0,120) || assetCategories[type]);
         const asset = await api("/api/assets", "POST", data);
         images.unshift(asset); draft.assetIds.push(asset.id); changed();
       }
-      $("#quick-upload-status").textContent = `已导入 ${files.length} 张${types[type]}图，也可在资产库复用。`;
+      $("#quick-upload-status").textContent = `已导入 ${files.length} 张${assetCategories[type]}图，也可在资产库复用。`;
     } catch (e) {
       $("#quick-upload-status").textContent = e.message;
       throw e;
@@ -150,7 +155,7 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
       case "quick-pick":
         await refresh();
         picking = {type,ids:new Set(draft.assetIds)};
-        modal("选择"+types[type]+"素材",'<div class="library-search"><input type="search" id="quick-search" placeholder="搜索素材名称或描述" aria-label="搜索素材"></div><div class="picker-grid" id="quick-picker"></div>',
+        modal("选择"+assetCategories[type]+"素材",'<div class="library-search"><input type="search" id="quick-search" placeholder="搜索素材名称或描述" aria-label="搜索素材"></div><div class="picker-grid" id="quick-picker"></div>',
           button("close","取消","light")+button("quick-apply","使用所选素材","accent","check"));
         pickerGrid(); break;
       case "quick-apply":
@@ -174,7 +179,6 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
   document.addEventListener("input", e=>{if(e.target.id==="quick-search")pickerGrid();});
   document.addEventListener("change", e=>{
     if (!e.target.matches("#quick-picker input")) return;
-    if (e.target.checked && picking.ids.size >= 10) {e.target.checked=false;fail(Error("人物和场景合计最多 10 张。"));return;}
     if (e.target.checked) picking.ids.add(e.target.value); else picking.ids.delete(e.target.value);
   });
   materials();

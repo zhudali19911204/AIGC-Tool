@@ -129,9 +129,29 @@ def check(window, store, asset_id):
         assert js("""!document.querySelector('#chat-view').hidden && document.querySelector('#project-meta').hidden
             && document.querySelector('.head-actions').hidden && document.querySelector('#crumb-title').textContent === '生成资产图'""")
 
-    for category, name in (("character", "柳如烟"), ("scene", "雨后街角")):
+    for category, name in (("character", "柳如烟"), ("scene", "雨后街角"), ("prop", "雕花木盒")):
         click('#nav [data-page=assets]')
+        if category == "prop":
+            click('.library-types [data-category=prop]')
+            assert js("Array.from(document.querySelectorAll('.library-types button'),el=>el.textContent)") == ["全部","人物","场景","道具","音色"]
+            click('#assets-view [data-do=asset-upload]')
+            assert js("document.querySelector('#asset-form').elements.category.value") == "prop"
+            js("""(() => {
+                const png = atob(document.createElement('canvas').toDataURL().split(',')[1]);
+                const files = new DataTransfer();
+                files.items.add(new File([Uint8Array.from(png,c=>c.charCodeAt(0))],'铜怀表.png',{type:'image/png'}));
+                const input = document.querySelector('#asset-form [type=file]');
+                input.files = files.files;
+                input.dispatchEvent(new Event('change',{bubbles:true}));
+            })()""")
+            click('dialog [data-do=asset-submit]')
+            wait("!document.querySelector('dialog').open && document.querySelector('#asset-grid .asset-card strong')?.textContent==='铜怀表'")
+            assert js("document.querySelectorAll('#asset-grid .asset-card').length") == 1
         click('#assets-view [data-do=asset-generate]')
+        if category == "prop":
+            assert js("document.querySelector('#asset-form').elements.category.value") == "prop"
+            assert js("document.querySelector('#asset-form').elements.size.value") == "1024*1024"
+            assert js("document.querySelector('#asset-form').elements.voice.disabled")
         js(f"""(() => {{
             const form = document.querySelector('#asset-form');
             form.elements.category.value = {json.dumps(category)};
@@ -142,7 +162,7 @@ def check(window, store, asset_id):
         click('dialog [data-do=asset-submit]')
         asset_heading(name)
     images = [j for j in store.jobs(generated_id) if j["kind"] == "image"]
-    assert len(images) == 2
+    assert len(images) == 3
     click(f'#projects [data-do=project][data-id="{saved_id}"]')
     wait("document.querySelector('#project-name').textContent === '新片'")
     for job in images:
@@ -152,6 +172,21 @@ def check(window, store, asset_id):
         asset_heading(data["name"])
     click('#nav [data-page=board]')
     wait("!document.querySelector('#project-meta').hidden && document.querySelector('#project-name').textContent === '原项目'")
+    click('[data-do=asset-pick]')
+    wait("!!document.querySelector('dialog[open] #picker-category option[value=prop]')")
+    js("const s=document.querySelector('#picker-category'); s.value='prop'; s.dispatchEvent(new Event('change',{bubbles:true}))")
+    wait("document.querySelector('#picker-grid .picker-card')?.textContent.includes('铜怀表')")
+    assert js("document.querySelectorAll('#picker-grid .picker-card').length") == 1
+    click('#picker-grid input')
+    click('dialog [data-do=asset-apply]')
+    click('[data-do=tab][data-tab=prompt]')
+    wait("!!document.querySelector('#inspector .prompt-refs img[alt=\"道具 · 铜怀表\"]')")
+    click('#nav [data-page=quick]')
+    click('[data-do=quick-pick][data-type=prop]')
+    wait("document.querySelector('#quick-picker .picker-card')?.textContent.includes('铜怀表')")
+    click('#quick-picker input')
+    click('dialog [data-do=quick-apply]')
+    wait("document.querySelector('#quick-groups .quick-asset figcaption')?.textContent==='铜怀表'")
 
 
 def main():
@@ -180,7 +215,7 @@ def main():
 
         try:
             with patch.object(agent, "launch"), patch.object(agent, "require_ready", side_effect=[
-                Problem("本地模拟暂时失败", 503), None, None, None,
+                Problem("本地模拟暂时失败", 503), None, None, None, None,
             ]):
                 webview.start(run, gui="edgechromium", storage_path=str(Path(temp) / "browser"))
         finally:
@@ -189,7 +224,7 @@ def main():
             agent.shutdown()
         if errors:
             raise AssertionError(errors[0])
-        print("PASS: blank and same-name briefs, save, cancel, retry, adoption, character and scene titles on launch and reopen")
+        print("PASS: brief and asset task titles, prop import and filters, storyboard and quick-film prop selection")
 
 
 if __name__ == "__main__":

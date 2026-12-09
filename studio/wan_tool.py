@@ -177,7 +177,8 @@ def matched_images(folder, request):
             guide.append(f"图{i+1}对应{labels[i]}。")
         else:
             guide.append(f"图{i+1}从左到右分别为{'、'.join(labels[i:end])}，每格是一项独立素材。")
-    guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局。成片使用单一连续画面。")
+    guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局，按道具图保持物件的外形与材质。" +
+                 ("片段内按分镜时间码切镜。" if request.get("kind") == "segment" else "成片使用单一连续画面。"))
     for name, _, role, purpose in anchors:
         media.append(image_media(folder, [name]))
         guide.append(f"图{len(media)}为{role}，参照它安排本镜{purpose}。")
@@ -253,6 +254,8 @@ def submit_attempt(folder, key, request):
             if request.get("matchFrames") and request.get("refs"):
                 guidance = None  # The exact image bindings are appended when the Wan media array is built.
             text = "\n".join(filter(None, [request.get("style"), prompt.strip(), guidance]))
+            if request.get("kind") == "segment":
+                text = request["prompt"] + "\n片段首尾的衔接调度：" + prompt.strip()
             if len(text) > 20000:
                 raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
             request = {**request, "prompt": text}
@@ -261,7 +264,7 @@ def submit_attempt(folder, key, request):
             raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
         links = voice_links(folder, voices) if voices else []
         data = payload(folder, request, links)
-        if request.get("kind") == "video":
+        if request.get("kind") in ("video", "segment"):
             record = {"prompt": data["input"]["prompt"]}
             if request.get("referenceLabels"):
                 record["referenceLabels"] = request["referenceLabels"]

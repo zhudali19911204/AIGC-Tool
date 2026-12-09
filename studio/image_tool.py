@@ -17,6 +17,8 @@ ENDPOINT = ORIGIN + "/api/v1/services/aigc/multimodal-generation/generation"
 def payload(request):
     fields = asset_fields(request, require_prompt=True)
     prompt = f"{CATEGORIES[fields['category']]}资产图《{fields['name']}》。{fields['prompt']}"
+    if fields["category"] == "prop":
+        prompt += "\n清楚呈现道具的外形、材质及可辨认的细节，供后续分镜参考。"
     if request.get("style"):
         prompt += "\n视觉风格：" + request["style"]
     return {"model": MODEL, "input": {"messages": [{"role": "user", "content": [{"text": prompt}]}]},

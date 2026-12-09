@@ -96,7 +96,7 @@ def generated_sample(store, key, voice, row, need_link):
 def references(store, jid, voices, rejected, plan_key, upload_key):
     job = store.job(jid)
     allowed = {r["voice"] for r in json.loads(job["voice_cast"] or "[]")}
-    if (job["kind"] not in ("video", "rough", "quick") or job["status"] not in ("running", "paused", "error")
+    if (job["kind"] not in ("video", "segment", "rough", "quick") or job["status"] not in ("running", "paused", "error")
             or not isinstance(voices, list) or not 1 <= len(voices) <= 5
             or any(not isinstance(v, str) or v not in allowed for v in voices) or len(set(voices)) != len(voices)):
         raise Problem("本次任务没有选择这些角色音色。", 403)

@@ -1,0 +1,136 @@
+import json
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from app import create_app
+from studio import export, segments, wan_tool
+from studio.assets import add_asset
+from studio.store import Problem, new_shot, uid
+
+
+class SegmentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        app = create_app(temp.name)
+        self.store, self.agent = app.extensions["studio"]
+        self.client = app.test_client()
+        token = re.search(r'name="studio-session" content="([^"]+)', self.client.get("/").get_data(as_text=True))[1]
+        self.headers = {"X-Studio-Token": token}
+        self.pid = self.store.list_projects()[0]["id"]
+        self.api = "/api/projects/" + self.pid
+        self.a, self.b = [new_shot(dict(title=name, duration=n, visual=visual, camera="固定", line=line))
+                          for name,n,visual,line in (("门内",2,"小林挥手","小林：早。"), ("门外",3,"阿晴回头","阿晴：早。"))]
+        self.store.update(self.pid, lambda p:p.update(shots=[self.a,self.b], brief="", script="原剧本中的对白。", target=5))
+
+    def start(self, kind, sid=None, **extra):
+        payload = {"kind":kind, "shot":sid, "revision":self.store.read(self.pid)["revision"], **extra}
+        with patch.object(self.agent, "require_ready"), patch.object(self.agent, "launch"):
+            return self.client.post(self.api+"/jobs", json=payload, headers=self.headers)
+
+    def test_limit_assets_and_natural_boundaries(self):
+        for n in range(2, 601):
+            durations = segments.budgets(n)
+            self.assertEqual(len(durations), (n+29)//30)
+            self.assertEqual(sum(durations), n)
+            self.assertTrue(all(2 <= d <= 30 for d in durations))
+        shots = [new_shot({"duration":n}) for n in (10,15,6)]
+        segments.assign(shots, [{"segment":1},{"segment":2},{"segment":2}], [16,15])
+        self.assertEqual([g["duration"] for g in segments.layout({"shots":shots})], [10,21])
+        with self.assertRaises(Problem):
+            segments.assign(shots, [{"segment":1}]*3, [16,15])
+        with self.assertRaises(Problem):
+            segments.assign(shots, [{"segment":1},{"segment":3},{"segment":2}], [16,15])
+        fast = [new_shot({"duration":n}) for n in (1,1,29)]
+        segments.assign(fast, [{"segment":1},{"segment":1},{"segment":2}], [16,15])
+        self.assertEqual([g["duration"] for g in segments.layout({"shots":fast})], [2,29])
+        with self.assertRaisesRegex(Problem, "至少需要2秒"):
+            segments.assign(fast, [{"segment":1},{"segment":2},{"segment":2}], [16,15])
+        self.assertEqual(segments.budgets(15, 11), [8,7])
+        self.a.update(assetIds=[str(i) for i in range(10)], segment=1)
+        self.b.update(assetIds=["11"], segment=1)
+        with self.assertRaises(Problem):
+            segments.check_images([self.a,self.b])
+        self.assertEqual([g["duration"] for g in segments.layout({"shots":[self.a,self.b]})], [2,3])
+
+    def test_existing_script_plans_multiple_shots_and_keeps_original(self):
+        response = self.start("board", boardBrief={"target":31, "useProjectScript":True})
+        self.assertEqual(response.status_code, 201, response.json)
+        jid = response.json["id"]
+        folder = self.store.root/"runs"/jid
+        meta = json.loads((folder/"input.json").read_text("utf8"))
+        self.assertEqual(meta["segmentDurations"], [16,15])
+        self.assertEqual(meta["sourceScript"], "原剧本中的对白。")
+        raw = [{"segment":n, "duration":d, "title":str(i), "prompt":"镜头缓推"} for i,(n,d) in
+               enumerate(((1,7),(1,5),(2,10),(2,9)))]
+        wan_tool.atomic_json(folder/"result.json", {"script":"带有导演标注的草案", "shots":raw})
+        self.assertEqual(self.client.get(self.api+"/jobs").json[0]["status"], "ready")
+        project = self.client.post(f"/api/jobs/{jid}/adopt", json={}, headers=self.headers).json
+        self.assertEqual(project["script"], meta["sourceScript"])
+        self.assertEqual([(g["duration"],len(g["shotIds"])) for g in project["segments"]], [(12,2),(19,2)])
+        self.assertEqual(len(self.store.read(self.pid)["shots"]), 2)
+
+    @unittest.skipUnless(export.ffmpeg(), "需要 FFmpeg")
+    def test_one_wan_submission_for_the_whole_segment_and_atomic_clip_import(self):
+        ids = []
+        with self.store.db(write=True) as con:
+            for name in ("小林","阿晴"):
+                aid = uid()
+                key = "media/" + aid + ".jpg"
+                Image.new("RGB",(96,96),"white").save(self.store.asset(key))
+                add_asset(con, aid, dict(name=name,category="character",prompt=name), key, "本地")
+                ids.append(aid)
+        self.a.update(assetIds=ids, prompt="图1的小林向图2的阿晴点头。")
+        self.b.update(assetIds=ids[::-1], prompt="图1的阿晴走向图2的小林。")
+        self.store.update(self.pid, lambda p:p.update(shots=[self.a,self.b]))
+        response = self.start("segment", self.b["id"])
+        self.assertEqual(response.status_code, 201, response.json)
+        jid = response.json["id"]
+        folder = self.store.root/"runs"/jid
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        self.assertEqual(self.start("segment", self.a["id"]).status_code, 409)
+        self.assertEqual(self.client.delete(self.api+"/shots/"+self.a["id"], json={}, headers=self.headers).status_code,409)
+        with patch.object(wan_tool,"remote",return_value={"output":{"task_id":"cloud-123"}}) as remote:
+            for _ in range(2):
+                self.assertEqual(wan_tool.submit_once(folder, "local-test", spec), "cloud-123")
+            remote.assert_called_once()
+            payload = remote.call_args.args[2]
+        self.assertEqual(payload["parameters"]["duration"], 5)
+        self.assertEqual(len(payload["input"]["media"]), 2)
+        for phrase in ("[0–2秒]", "[2–5秒]", "图2的阿晴走向图1的小林", "阿晴：早。"):
+            self.assertIn(phrase,payload["input"]["prompt"])
+        export.command([export.ffmpeg(), "-loglevel","error","-f","lavfi","-i","color=red:s=64x64:r=12:d=2",
+                        "-f","lavfi","-i","color=blue:s=64x64:r=12:d=3","-filter_complex","concat=n=2:v=1:a=0",
+                        "-c:v","libx264", str(folder/"video.mp4")])
+        wan_tool.atomic_json(folder/"result.json", {"task_id":"cloud-123"})
+        for _ in range(2):
+            job = self.client.get(self.api+"/jobs").json[0]
+            self.assertEqual(job["status"],"done",job["message"])
+        self.assertTrue(self.store.asset(json.loads(job["result"])["file"]).is_file())
+        shots = self.store.read(self.pid)["shots"]
+        for shot, channel in zip(shots,(0,2)):
+            self.assertEqual(len(shot["takes"]),1)
+            take = shot["takes"][0]
+            self.assertEqual((shot["selected"],take["task"],take["segmentJob"]), (take["id"],"cloud-123",jid))
+            thumb = folder/(shot["id"]+".png")
+            export.command([export.ffmpeg(),"-loglevel","error","-i",str(self.store.asset(take["file"])),
+                            "-frames:v","1","-vf","scale=1:1",str(thumb)])
+            with Image.open(thumb) as image:
+                self.assertGreater(image.convert("RGB").getpixel((0,0))[channel], 220)
+        self.assertEqual(self.client.get("/api/history").json[0]["file"], json.loads(job["result"])["file"])
+
+    def test_inflight_changes_do_not_replace_user_selected_version(self):
+        self.store.update(self.pid, lambda p:p.update(shots=[self.a]))
+        response = self.start("segment", self.a["id"])
+        folder = self.store.root/"runs"/response.json["id"]
+        self.store.update(self.pid, lambda p:p["shots"][0].update(prompt="用户刚采用的新提示词"))
+        (folder/"video.mp4").write_bytes(b"fixture")
+        wan_tool.atomic_json(folder/"result.json", {"task_id":"existing"})
+        self.assertEqual(self.client.get(self.api+"/jobs").json[0]["status"], "done")
+        shot = self.store.read(self.pid)["shots"][0]
+        self.assertIsNone(shot["selected"])
+        self.assertEqual(len(shot["takes"]), 1)

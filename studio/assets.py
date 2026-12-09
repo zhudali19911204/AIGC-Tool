@@ -9,8 +9,9 @@ from .voice_profiles import voice_name
 from .wan_tool import prompt_name_issue
 
 
-CATEGORIES = {"character": "人物", "scene": "场景"}
-SIZES = ("1024*1536", "1536*1024", "1024*1024")
+CATEGORIES = {"character": "人物", "scene": "场景", "prop": "道具"}
+DEFAULT_SIZES = {"character": "1024*1536", "scene": "1536*1024", "prop": "1024*1024"}
+SIZES = tuple(DEFAULT_SIZES.values())
 SHOT_IMAGE_LIMIT = 10
 CHARACTER_DIRECTIONS = """
 每镜提示词的画面正文要逐一使用本镜引用的人物资产原名。首次出场就用资产名称作主语，接上该人物的外观和动作。单独的参考图标签、名单和对白不能代替画面描述。
@@ -32,7 +33,7 @@ def asset_fields(data, require_prompt=False):
     if not name:
         raise Problem("请填写资产名称。")
     if require_prompt and not prompt:
-        raise Problem("请描述要生成的人物或场景。")
+        raise Problem("请填写要生成的资产图的画面描述。")
     return {"name": name, "category": category, "prompt": prompt}
 
 

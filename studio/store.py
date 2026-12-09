@@ -80,7 +80,7 @@ def edit_shot(shot, fields):
         if key in fields:
             shot[key] = string(fields[key], 120 if key == "title" else 12000)
     if "duration" in fields:
-        shot["duration"] = seconds(fields["duration"])
+        shot["duration"] = seconds(fields["duration"], 1)
     if not shot.get("title"):
         raise Problem("请填写镜头名称。")
     return shot
@@ -117,7 +117,7 @@ def selected_assets(con, ids, retained=(), *, max_count=10):
     if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
         raise Problem("请选择有效的资产图，每张只需添加一次。")
     if max_count is not None and len(ids) > max_count:
-        raise Problem(f"人物和场景合计最多可选 {max_count} 张资产图。")
+        raise Problem(f"合计最多可选 {max_count} 张资产图。")
     rows = {r["id"]: dict(r) for r in con.execute(
         "SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
     if any(i not in rows or (rows[i]["archived"] and i not in retained) for i in ids):
@@ -212,6 +212,8 @@ class Store:
                 con.execute("ALTER TABLE jobs ADD COLUMN brief_assets TEXT")
             if "voice_cast" not in columns:
                 con.execute("ALTER TABLE jobs ADD COLUMN voice_cast TEXT")
+            if "segment_shots" not in columns:
+                con.execute("ALTER TABLE jobs ADD COLUMN segment_shots TEXT")
             history.link_older_boards(con, self.root)
             if first_workspace:
                 self.put(con, sample())
@@ -243,6 +245,7 @@ class Store:
 
     @staticmethod
     def with_shot_assets(con, project):
+        from .segments import layout
         ids = {aid for shot in project["shots"] for aid in shot.setdefault("assetIds", [])}
         ids.update(project.setdefault("briefAssetIds", []))
         project["shotAssets"] = {}
@@ -251,12 +254,13 @@ class Store:
             rows = con.execute("SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))",
                                (json.dumps(sorted(ids)),))
             project["shotAssets"] = {r["id"]: dict(r) for r in rows}
+        project["segments"] = layout(project)
         return project
 
     def put(self, con, project):
         project["revision"] += 1
         project["updated"] = now()
-        body = {k: v for k, v in project.items() if k != "shotAssets"}
+        body = {k: v for k, v in project.items() if k not in ("shotAssets", "segments")}
         con.execute("INSERT OR REPLACE INTO projects VALUES(?,?,?)",
                     (project["id"], json.dumps(body, ensure_ascii=False), project["updated"]))
         return self.with_shot_assets(con, project)
@@ -282,6 +286,10 @@ class Store:
                                AND status IN ('running','ready','paused')
                                AND shot IN (SELECT value FROM json_each(?))""", (pid, json.dumps(ids)))
             blocked = {row["shot"] for row in rows}
+            extra = con.execute("""SELECT member.value FROM jobs, json_each(jobs.segment_shots) member
+                                WHERE jobs.project=? AND jobs.status IN ('running','paused','ready')
+                                AND member.value IN (SELECT value FROM json_each(?))""", (pid, json.dumps(ids)))
+            blocked.update(row[0] for row in extra)
             if blocked:
                 names = "、".join(f"{i:02d} {s['title']}" for i, s in enumerate(shots, 1) if s["id"] in blocked)
                 raise Problem(f"镜头「{names}」还有未结束的任务，请先完成或关闭任务。", 409)
@@ -381,7 +389,7 @@ class Store:
             raise Problem("已有同一音轨的生成任务，请在「任务与导出」查看或继续原任务。", 409)
 
     def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None, export_mix=None,
-                narration_source=None, voice_cast=None, line_changes=None):
+                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None):
         jid = uid()
         with self.db(write=True) as con:
             project = self.get(con, pid, expected)
@@ -389,6 +397,13 @@ class Store:
                 shot_by_id(project, sid)
             if kind in ("music", "speech"):
                 self.check_audio_job(con, pid, sid, kind)
+            if segment_shots:
+                busy = con.execute("""SELECT jobs.id FROM jobs, json_each(jobs.segment_shots) member
+                                   WHERE jobs.project=? AND jobs.status IN ('running','paused')
+                                   AND member.value IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                                   (pid, json.dumps(segment_shots))).fetchone()
+                if busy:
+                    raise Problem("这个片段已有生成任务，请在「任务与导出」查看或继续原任务。", 409)
             if brief_assets:
                 selected_assets(con, brief_assets, project["briefAssetIds"], max_count=None)
             if line_changes:
@@ -401,9 +416,10 @@ class Store:
                 if narration_source is not None:
                     project["narrationSource"] = narration_source
                 self.put(con, project)
-            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets,voice_cast) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            con.execute("INSERT INTO jobs(id,project,shot,kind,status,message,created,owner,brief_assets,voice_cast,segment_shots) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (jid, pid, sid, kind, "running", message, now(), os.getpid() if kind in ("export", "music") else None,
-                         json.dumps(brief_assets) if brief_assets else None, json.dumps(voice_cast) if voice_cast else None))
+                         json.dumps(brief_assets) if brief_assets else None, json.dumps(voice_cast) if voice_cast else None,
+                         json.dumps(segment_shots) if segment_shots else None))
             if prepared is not None:
                 prepared.rename(self.root / "runs" / jid)
         return jid

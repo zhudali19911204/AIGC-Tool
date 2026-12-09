@@ -38,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, continuity, export, history, quickfilm, shot_optimization, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -324,7 +324,11 @@ def create_app(data_dir):
             raise Problem("需要当前项目版本。")
         with store.db() as con:
             project = store.get(con, pid, revision)
-        source = continuity.adjacent_versions(project, sid)[side]
+        if request.args.get("unit") == "segment":
+            _, members = segments.members(project, sid)
+            source = segments.neighbors(project, members)[side]
+        else:
+            source = continuity.adjacent_versions(project, sid)[side]
         if not source or any(source[k] != request.args.get(k) for k in ("shot", "take")):
             raise Problem("相邻镜头或版本已变更，请重新打开衔接预览。", 409)
         path = continuity.cut_frame(store, source, side, project["ratio"], project["quality"])

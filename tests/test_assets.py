@@ -60,8 +60,9 @@ class AssetTests(unittest.TestCase):
     def test_board_sends_ordered_asset_pixels_and_adopts_per_shot_references(self):
         hero = self.upload("女主", "character", "blue")
         scene = self.upload("大厅", "scene", "red")
+        prop = self.upload("铜怀表", "prop", "green")
         unused = self.upload("无关素材")
-        ids = [scene["id"], hero["id"]]
+        ids = [scene["id"], hero["id"], prop["id"]]
         source = self.store.read(self.pid)
         jid, folder = self.start("board", boardBrief={"name":"另一部片","brief":"","target":6,"briefAssetIds":ids})
         self.assertEqual(self.store.read(self.pid), source)
@@ -69,22 +70,22 @@ class AssetTests(unittest.TestCase):
         self.assertTrue(cfg["modelProviders"]["openai"][0]["generationConfig"]["modalities"]["image"])
         with self.assertRaisesRegex(Problem, "图片输入"):
             prompt_attachments(folder, False)
-        content, first, second = prompt_attachments(folder, True)
+        content, *pictures = prompt_attachments(folder, True)
         context = json.loads(content["resource"]["text"])
         self.assertEqual((context["kind"], context["target"], context["brief"]), ("board", 6, ""))
-        self.assertEqual(context["referenceLabels"], ["场景「大厅」", "人物「女主」"])
+        self.assertEqual(context["referenceLabels"], ["场景「大厅」", "人物「女主」", "道具「铜怀表」"])
         self.assertEqual([a["id"] for a in context["assets"]], ids)
         self.assertNotIn(unused["id"], content["resource"]["text"])
-        self.assertEqual([base64.b64decode(b["data"]) for b in (first, second)],
-                         [self.store.asset(a["file"]).read_bytes() for a in (scene, hero)])
+        self.assertEqual([base64.b64decode(b["data"]) for b in pictures],
+                         [self.store.asset(a["file"]).read_bytes() for a in (scene, hero, prop)])
         self.assertIn("images", context["taskInstructions"])
         for aid in ids:
             path = "/api/assets/"+aid
             self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 409)
             self.client.patch(path, headers=self.headers, json={"archived":True})
         shots = [{"title":t, "duration":2, "prompt":t, "images":images} for t,images in
-                 (("门厅",[1]),("女主进门",[2,1]),("片尾",[]))]
-        (folder/"result.json").write_text(json.dumps({"script":"女主走入大厅，朝镜头挥手。","shots":shots}), "utf8")
+                 (("门厅",[1]),("女主进门看铜怀表",[2,1,3]),("片尾",[]))]
+        (folder/"result.json").write_text(json.dumps({"script":"女主走入大厅，低头看铜怀表。","shots":shots}), "utf8")
         self.agent.sync(self.store.job(jid))
         job = self.store.job(jid)
         self.assertEqual(job["status"], "ready", job["message"])
@@ -92,11 +93,37 @@ class AssetTests(unittest.TestCase):
         adopted = self.client.post(f"/api/jobs/{jid}/adopt", headers=self.headers, json={}).json
         self.assertNotEqual(adopted["id"], self.pid)
         self.assertEqual(adopted["briefAssetIds"], ids)
-        self.assertEqual([s["assetIds"] for s in adopted["shots"]], [[ids[0]], ids[::-1], []])
+        self.assertEqual([s["assetIds"] for s in adopted["shots"]], [[scene["id"]], [hero["id"],scene["id"],prop["id"]], []])
         self.assertEqual(self.store.read(self.pid), source)
         for s in adopted["shots"]:
             _, refs, _ = self.agent.prepare(adopted, "video", s["id"])
             self.assertEqual(refs, [adopted["shotAssets"][i]["file"] for i in s["assetIds"]])
+        segment, refs, _ = self.agent.prepare(adopted, "segment", adopted["shots"][1]["id"])
+        self.assertEqual(refs, [a["file"] for a in (scene, hero, prop)])
+        self.assertIn("道具「铜怀表」参照图3", segment["prompt"])
+
+    def test_props_can_be_generated_and_existing_assets_reclassified(self):
+        image = {"category":"prop", "name":"提灯", "prompt":"黄铜外壳，红色玻璃。", "useStyle":False}
+        jid, folder = self.start("image", image=image)
+        spec = json.loads((folder/"input.json").read_text("utf8"))
+        request = image_tool.payload(spec)
+        self.assertEqual(request["parameters"]["size"], "1024*1024")
+        self.assertIn("道具资产图《提灯》", request["input"]["messages"][0]["content"][0]["text"])
+        (folder/"asset.png").write_bytes(png())
+        wan_tool.atomic_json(folder/"result.json", {"request_id":"local-test"})
+        generated = next(a for a in self.client.get("/api/assets").json if a["id"] == jid)
+        self.assertEqual((generated["category"], generated["voice"]), ("prop", ""))
+        imported = self.upload("银钥匙", "scene")
+        sid = self.shots[0]["id"]
+        self.assertEqual(self.assign(sid, [imported["id"]]).status_code, 200)
+        edited = self.client.patch("/api/assets/"+imported["id"], headers=self.headers,
+                                   json={"category":"prop","voice":"inapplicable"})
+        self.assertEqual(edited.status_code, 200, edited.json)
+        self.assertEqual((edited.json["file"], edited.json["voice"]), (imported["file"], ""))
+        project = create_app(self.root).extensions["studio"][0].read(self.pid)
+        prompt = self.agent.prepare(project,"prompt",sid)[0]
+        self.assertIn("道具「银钥匙」", prompt["referenceLabels"])
+        self.assertEqual(prompt["promptCharacters"], {})
 
     def test_saved_brief_assets_archive_copy_clear_and_reopen(self):
         hero = self.upload("主角", "character")["id"]

@@ -150,14 +150,26 @@ class WanVoiceTests(unittest.TestCase):
         context = json.loads(prompt_attachments(folder, True)[0]["resource"]["text"])
         self.assertEqual([r["speaker"] for r in context["voiceCast"]], ["阿晴", "小林"])
         self.assertNotIn("voice", context["voiceCast"][0])
-        board = {"script":"两人相遇", "shots":[{"prompt":"小林挥手","images":[2],"line":"小林：来了。"},
-                                             {"prompt":"小林停步，阿晴点头","images":[2,1],"line":"阿晴：好。"}]}
+        board = {"script":"两人相遇", "shots":[{"duration":4,"prompt":"小林挥手","images":[2],"line":"小林：来了。"},
+                                             {"duration":6,"prompt":"小林停步，阿晴点头","images":[2,1],"line":"阿晴：好。"}]}
         project = quickfilm.storyboard(meta, board, jid)
         parts = quickfilm.requests_for(meta, project)
         self.assertEqual([[(r["speaker"], r["image"]) for r in part["voiceCast"]] for part in parts],
-                         [[("小林",1)], [("阿晴",2),("小林",1)]])
+                         [[("阿晴",2),("小林",1)]])
         self.assertIn("小林：来了。", parts[0]["prompt"])
-        self.assertEqual([len(wan_tool.voice_prompt(part)[1]) for part in parts], [1,2])
+        self.assertEqual([len(wan_tool.voice_prompt(part)[1]) for part in parts], [2])
+
+    def test_quick_film_plans_enough_segments_for_distinct_voices(self):
+        people = [self.asset("角色" + str(i)) for i in range(6)]
+        roles = [{"assetId":a["id"], "voice":self.voice(a["name"])} for a in people]
+        args = {"assetIds":[a["id"] for a in people], "target":15, "requestId":uid(), "cast":roles}
+        response = self.client.post("/api/quick-films", headers=self.headers, json=args)
+        self.assertEqual(response.status_code,201,response.json)
+        folder = self.root/"runs"/response.json["id"]
+        meta = quickfilm.read(folder/"input.json")
+        self.assertEqual(meta["segmentDurations"],[8,7])
+        context = json.loads(prompt_attachments(folder,True)[0]["resource"]["text"])
+        self.assertEqual([r["voiceGroup"] for r in context["voiceCast"]], list(range(1,7)))
 
     def test_existing_voice_can_supply_a_shareable_sample_once_and_native_dub_can_be_replaced(self):
         key = self.voice("旧音色")
