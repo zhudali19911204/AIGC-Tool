@@ -95,6 +95,6 @@ def list_entries(con, root):
         if e["kind"] == "image":
             e["hasAsset"] = e["id"] in images
         # A draft can be large. Its owner supplies the full draft when the user opens it.
-        if e["kind"] in ("board", "prompt", "optimize", "autocut"):
+        if e["kind"] in ("board", "prompt", "optimize", "autocut") or (e["kind"] == "insert_segment" and e["status"] != "done"):
             e["result"] = None
     return sorted(entries, key=lambda e: e["created"], reverse=True)

@@ -7,6 +7,7 @@ import {cutSettings,editCut} from "./autocut.js";
 import {cutVoice,mountSoundtrack,readAudioMix,shotSpeechPanel} from "./soundtrack.js";
 import {openVoiceSample} from "./recording.js";
 import {mountCasting} from "./casting.js";
+import {insertionForm,previewInsertion} from "./segment-insert.js";
 
 const $=(s)=>document.querySelector(s);
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -20,6 +21,7 @@ const projectPages=["board","brief","chat"];
 const blankBrief={name:"",brief:"",style:"",ratio:"9:16",quality:"720P",target:30};
 let dirty={},formatEdits={},saving=null,saveTimer,toastTimer,frame,lastTick,stageKey="",polling=null,jobSignature="";
 let pendingRemoval=[], projectLoad=0, jobsVersion=0;
+let insertionRequest=0;
 let historyRows=null,historyScope="all",historyFlight=null,historyError="";
 const total=()=>S.p?.shots.reduce((v,s)=>v+s.duration,0)||0;
 const shot=()=>S.p?.shots.find(s=>s.id===S.sid);
@@ -38,7 +40,8 @@ const options=(values,value)=>values.map(v=>`<option ${v===value?"selected":""}>
 const field=(label,content)=>`<label class="field"><span>${label}</span>${content}</label>`;
 const fieldText=(name,value,attrs="")=>`<input data-field="${name}" value="${esc(value)}" ${attrs}>`;
 const area=(name,value,rows=3,placeholder="")=>`<textarea data-field="${name}" rows="${rows}" maxlength="12000" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`;
-const kinds={board:"生成剧本与分镜",prompt:"生成提示词",optimize:"优化镜头与提示词",video:"生成镜头",segment:"生成片段",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
+const kinds={board:"生成剧本与分镜",insert_segment:"追加片段分镜",prompt:"生成提示词",optimize:"优化镜头与提示词",video:"生成镜头",segment:"生成片段",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
+const reviewLabels={optimize:"预览优化草案",insert_segment:"预览追加片段"};
 const statuses={running:"进行中",paused:"待继续",ready:"待采用",done:"已完成",error:"需要处理",closed:"已关闭"};
 
 async function api(path,method="GET",data){
@@ -227,7 +230,30 @@ function timeline(){
   }));
   $("#strip").innerHTML=(S.p.segments||[]).map(g=>`<section class="segment-group" aria-label="片段 ${g.number}">
     <button class="segment-heading" data-do="select" data-id="${esc(g.shotIds[0])}"><strong>片段 ${g.number}</strong><small>${g.duration} 秒 · ${g.shotIds.length} 个分镜</small></button>
-    <div class="segment-cards">${g.shotIds.map(id=>cards.get(id)).join("")}</div></section>`).join("")||'<span class="empty-strip">添加第一个镜头，或从创作简报生成分镜。</span>';
+    <div class="segment-cards">${g.shotIds.map(id=>cards.get(id)).join("")}</div>
+    <div class="segment-insert-actions">${[["before","前"],["after","后"]].map(([side,label])=>
+      button("insert-segment",label+"插片段","text-btn","plus",`data-anchor="${esc(g.shotIds[0])}" data-side="${side}" aria-label="在片段 ${g.number} ${label}插入新片段"`)).join("")}</div></section>`).join("")||
+    button("insert-segment","AI 创建首个片段","light","plus",'data-side="after"');
+}
+async function openInsertion(anchor,side,saved=null){
+  const pid=S.p.id, request=++insertionRequest, load=projectLoad;
+  await flush();
+  const [p,assets]=await Promise.all([api("/api/projects/"+pid),api("/api/assets")]);
+  if(request!==insertionRequest||load!==projectLoad||S.page!=="board"||S.p?.id!==pid)return;
+  if(p.revision>S.p.revision)refreshBoard(p);
+  insertionForm(p,anchor,side,assets,saved,{modal,button,field,esc,url});
+}
+async function planInsertion(form){
+  if(!form?.reportValidity()||S.p?.id!==form.dataset.project||!form.closest("dialog[open]"))return;
+  const pid=form.dataset.project, insertion=form.readInsertion();
+  let job;
+  try{
+    job=await api("/api/projects/"+pid+"/jobs","POST",{kind:"insert_segment",revision:Number(form.dataset.revision),insertion});
+  }catch(err){
+    if(err.status===409&&form.isConnected&&S.p?.id===pid)await openInsertion(insertion.anchor,insertion.side,insertion);
+    throw err;
+  }
+  if(S.p?.id===pid&&form.closest("dialog[open]")){close();await openChat(job.id,"insert_segment");await poll();}
 }
 function chooseShotsToRemove(ids){
   const rows=S.p.shots.map((s,i)=>`<label class="removal-row">
@@ -344,7 +370,9 @@ function segmentContents(shots){
   }).join("")+'</ol>';
 }
 function videoReferenceGallery(refs){
-  return refs.length?`<div class="field-title">随视频提交的分镜参考图 · ${refs.length} 张</div>`+referenceGallery(refs,"随视频提交的分镜参考图"):"";
+  if(!refs.length)return "";
+  const sheets=refs.length>10?'<p class="hint">全部原图按编号合成参考图表，万相按各镜的素材名称和编号生成。</p>':"";
+  return `<div class="field-title">随视频提交的分镜参考图 · ${refs.length} 张</div>`+referenceGallery(refs,"随视频提交的分镜参考图")+sheets;
 }
 function earlierShots(s){
   return S.p.shots.slice(0,S.p.shots.findIndex(item=>item.id===s.id));
@@ -642,7 +670,7 @@ function jobsPage(){
     if(!["export","music"].includes(j.kind))buttons+=button(readOnly?"archive-record":"conversation",readOnly?"查看记录":"打开对话","light","",`data-id="${j.id}"`);
     if(!j.archived){
       if(j.kind==="autocut"&&j.status==="done")buttons+=button("cut-review","预览剪辑方案","accent","film",`data-id="${j.id}"`);
-      if(j.status==="ready")buttons+=button("review",j.kind==="optimize"?"预览优化草案":"预览草案","accent","script",`data-id="${j.id}"`);
+      if(j.status==="ready")buttons+=button("review",reviewLabels[j.kind]||"预览草案","accent","script",`data-id="${j.id}"`);
       if(["paused","error"].includes(j.status)&&j.kind!=="export")buttons+=resumeAction(j);
       if(j.kind!=="export"&&["paused","error","ready"].includes(j.status))buttons+=button("close-job","关闭","subtle","",`data-id="${j.id}"`);
     }
@@ -698,7 +726,7 @@ async function pollProject(pid,version,quickId){
     if(sig!==jobSignature){
       S.jobs=jobs;renderNav();
       updateMusicStatus();
-      if(jobs.some(j=>j.status==="done"&&["video","segment","lipsync","rough","quick","music","speech"].includes(j.kind))){
+      if(jobs.some(j=>j.status==="done"&&["video","segment","insert_segment","lipsync","rough","quick","music","speech"].includes(j.kind))){
         if(hasEdits()||saving)return;
         const p=await api("/api/projects/"+pid);
         if(!current()||hasEdits()||saving)return;
@@ -739,7 +767,7 @@ function chatResult(){
     const image=library.byId(j.id);
     actions=`<button class="chat-asset" data-do="asset-detail" data-id="${j.id}"><img src="${url(image.file)}" alt=""><span>查看${esc(image.name)}</span></button>`;
   }
-  if(j.status==="ready")actions=button("review",j.kind==="optimize"?"预览优化草案":"预览草案","accent","script",`data-id="${j.id}"`);
+  if(j.status==="ready")actions=button("review",reviewLabels[j.kind]||"预览草案","accent","script",`data-id="${j.id}"`);
   if(j.status==="done"&&["video","lipsync","rough"].includes(j.kind)){
     const take=(j.kind==="rough"?S.p.roughs:target?.takes)?.find(v=>v.id===j.id);
     if(take)actions=saveVideo(take.file);
@@ -941,7 +969,7 @@ function frameDialog(sid,group){
   const pendingNext=!next&&S.p.shots[end]?'<p class="hint">下一片段的首镜尚未选用视频，本次承接前段结尾。</p>':"";
   const count=new Set(refs.map(r=>r.file)).size;
   const grouped=count+frames.length-10;
-  const layout=grouped>0?`<p class="hint">万相每次最多参考 10 张图，最后 ${grouped+1} 张分镜参考图会横向并排，按从左到右的顺序注明名称。</p>`:"";
+  const layout=count<=10&&grouped>0?`<p class="hint">万相每次最多参考 10 张图，最后 ${grouped+1} 张分镜参考图会横向并排，按从左到右的顺序注明名称。</p>`:"";
   const mode=refs.length?"万相同时参考本段全部选图和衔接画面。人物、场景和道具按选图生成，切点构图可能略有变化。":
     (next?"万相使用这两张图固定本镜首尾画面。":"万相使用前镜尾帧固定本镜起始画面。");
   modal(next?"接前后片段首尾帧":"接上一片段尾帧",`<div class="match-frames">${figures}</div>${segmentContents(shots)}${videoReferenceGallery(refs)}${layout}
@@ -1375,6 +1403,8 @@ async function perform(a,el){
         await go("board");await addVoiceSample();
       }
       break}
+    case "insert-segment":return openInsertion(el.dataset.anchor||null,el.dataset.side);
+    case "plan-insertion":return planInsertion(el.form);
     case "generate":return startCloud("segment",el.dataset.id);
     case "generate-matched":return startCloud("segment",el.dataset.id,null,{matchFrames:true});
     case "generate-prompt":await startCloud("prompt",el.dataset.id);break;
@@ -1435,6 +1465,7 @@ async function perform(a,el){
     case "close-job":await api("/api/jobs/"+el.dataset.id+"/close","POST",{});await refreshTasks();break;
     case "review":{await poll();const j=S.jobs.find(j=>j.id===el.dataset.id);if(j?.status!=="ready"||!j.result){await refreshTasks();break;}const d=JSON.parse(j.result);
       if(j.kind==="optimize")return previewOptimization(j,d);
+      if(j.kind==="insert_segment")return previewInsertion(j,d,{modal,button,esc});
       let preview=d.prompt||d.script;
       if(d.shots)preview+="\n\n"+d.shots.map((s,i)=>{
         const refs=(s.assetIds||[]).map(id=>d.assetLabels?.[id]).filter(Boolean);
@@ -1448,7 +1479,10 @@ async function perform(a,el){
     case "adopt":{
       if(S.p?.id!==el.dataset.project||!el.closest("dialog[open]"))break;
       const active=projectLoad,p=await api("/api/jobs/"+el.dataset.id+"/adopt","POST",{sourceDigest:el.dataset.digest});
-      if(active===projectLoad&&el.closest("dialog[open]")){close();S.page="board";S.jobs=[];jobSignature="";setProject(p,el.dataset.shot,el.dataset.tab);}
+      if(active===projectLoad&&el.closest("dialog[open]")){
+        close();S.page="board";S.jobs=[];jobSignature="";setProject(p,el.dataset.shot,el.dataset.tab);
+        if(el.dataset.inserted){$(".shot-card.selected")?.scrollIntoView({block:"nearest",inline:"center"});toast("新片段已导入当前项目");}
+      }
       await listProjects();await poll();break}
     case "view-rough":{const v=S.p.roughs.find(v=>v.id===el.dataset.id);modal("整片试拍",`<video style="width:100%" src="${url(v.file)}" controls></video><a class="button light" href="${url(v.file)}" download="试拍.mp4">保存 MP4</a>`);break}
     case "export":await openExport();break;

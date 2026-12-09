@@ -64,10 +64,11 @@ def character_voice(con, category, value):
 
 
 def assign_assets(store, shot, ids):
-    if isinstance(ids, list) and len(ids) + bool(shot["reference"]) > SHOT_IMAGE_LIMIT:
+    limit = None if shot.get("packReferences") else SHOT_IMAGE_LIMIT
+    if limit is not None and isinstance(ids, list) and len(ids) + bool(shot["reference"]) > limit:
         raise Problem("每个镜头最多使用 10 张参考图，包含单独上传的参考图。")
     with store.db() as con:
-        selected_assets(con, ids, shot.get("assetIds", []))
+        selected_assets(con, ids, shot.get("assetIds", []), max_count=limit)
     shot["assetIds"] = ids
 
 
@@ -76,18 +77,19 @@ def describe_assets(rows):
                  description=a["prompt"]) for n, a in enumerate(rows, 1)]
 
 
-def shot_image_ids(assets, numbers, shot_index, *, allow_empty=False):
+def shot_image_ids(assets, numbers, shot_index, *, allow_empty=False, limit=SHOT_IMAGE_LIMIT):
     if (not isinstance(numbers, list) or (not numbers and not allow_empty)
             or any(type(n) is not int or not 1 <= n <= len(assets) for n in numbers)
             or len(set(numbers)) != len(numbers)):
         raise Problem(f"请为镜头 {shot_index} 填写有效的素材编号 images。")
-    if len(numbers) > SHOT_IMAGE_LIMIT:
-        raise Problem(f"镜头 {shot_index} 引用了 {len(numbers)} 张图，每镜最多 {SHOT_IMAGE_LIMIT} 张。请将出场分配到多个镜头。")
+    if limit is not None and len(numbers) > limit:
+        raise Problem(f"镜头 {shot_index} 引用了 {len(numbers)} 张图，每镜最多 {limit} 张。请将出场分配到多个镜头。")
     return [assets[n - 1]["id"] for n in numbers]
 
 
-def board_shot_assets(assets, script, shots, require_all, characters=None):
-    assignments = [shot_image_ids(assets, s.get("images"), i, allow_empty=True) for i, s in enumerate(shots, 1)]
+def board_shot_assets(assets, script, shots, require_all, characters=None, *, limit=SHOT_IMAGE_LIMIT):
+    assignments = [shot_image_ids(assets, s.get("images"), i, allow_empty=True, limit=limit)
+                   for i, s in enumerate(shots, 1)]
     issues = []
     if require_all:
         used = {aid for row in assignments for aid in row}

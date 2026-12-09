@@ -129,7 +129,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   }
 
   function updatePickerCount() {
-    $("#picker-count").textContent=picker.form?`已选 ${picker.ids.length} 张`:`已选 ${picker.ids.length} / ${picker.max} 张`;
+    $("#picker-count").textContent=picker.max===null?`已选 ${picker.ids.length} 张`:`已选 ${picker.ids.length} / ${picker.max} 张`;
   }
 
   function pickerGrid() {
@@ -146,7 +146,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(!el.isConnected||el.closest("[hidden]")||(!form&&(project()?.id!==p.id||shot()?.id!==s.id)))return;
     const original=form?form.savedBrief.briefAssetIds:s.assetIds;
     const available=ids.filter(id=>{const a=byId(id);return a&&(!a.archived||original.includes(id));});
-    picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max:form?null:(s.reference?9:10)};
+    picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max:form||s.packReferences?null:(s.reference?9:10)};
     const missing=available.length!==ids.length?'<p class="hint">部分素材已被移除或归档，请核对本次选择。</p>':"";
     const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(assetCategories).map(([k,v])=>
       button("asset-picker-import","导入"+v+"图","subtle","plus",`data-category="${k}"`)).join("")}

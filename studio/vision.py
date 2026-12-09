@@ -15,14 +15,19 @@ from .store import Problem, shot_assets
 INLINE_IMAGES = 10
 
 
-def board_sheet_groups(count):
-    per_sheet = max(1, math.ceil(count / INLINE_IMAGES))
+def board_sheet_groups(count, slots=INLINE_IMAGES):
+    per_sheet = max(1, math.ceil(count / slots))
     return [list(range(first, min(first + per_sheet, count + 1))) for first in range(1, count + 1, per_sheet)]
 
 
+def reference_sheet_groups(meta):
+    reserved = sum(bool(frame) for frame in meta.get("frameNeighbors", {}).values()) if meta.get("matchFrames") else 0
+    return board_sheet_groups(len(meta["refs"]), INLINE_IMAGES - reserved)
+
+
 def write_board_sheets(folder, meta):
-    """Keep the original asset numbers visible in a single multimodal script request."""
-    groups = board_sheet_groups(len(meta["refs"]))
+    """Keep each original and its number visible within the available image slots."""
+    groups = reference_sheet_groups(meta)
     for page, numbers in enumerate(groups, 1):
         columns = math.ceil(math.sqrt(len(numbers)))
         cell = min(880, 1920 // columns)
@@ -113,8 +118,9 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         return parts
     names, labels = data["refs"], data["referenceLabels"]
     board = data.get("kind") == "board"
-    planning = board or data.get("kind") in ("quick", "quick-part")
-    if len(names) != len(labels) or (not planning and len(names) > INLINE_IMAGES) or bool(names) != data["has_reference"]:
+    planning = board or data.get("kind") in ("quick", "quick-part", "insert_segment")
+    if (len(names) != len(labels) or bool(names) != data["has_reference"]
+            or (len(names) > INLINE_IMAGES and not (planning or data.get("packReferences")))):
         raise Problem("任务的参考图清单不完整，请从当前镜头重新生成。", 409)
     history = data.get("previousShots", [])
     versions = data.get("versionReferences", [])
@@ -130,6 +136,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         fields = ("assets", "target")
     elif data.get("kind") == "segment":
         fields = ("segmentNumber", "duration", "plannedShots")
+    elif data.get("kind") == "insert_segment":
+        fields = ("script", "target", "notes", "insertNumber", "adjacent", "assets")
     elif data.get("kind") == "optimize":
         fields = ("shot", "optimization", "script")
     else:
@@ -138,12 +146,15 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if "shot" in context and data.get("promptCharacters"):
         context["shot"]["characterNames"] = list(data["promptCharacters"].values())
     sheets = []
-    if planning and len(names) > INLINE_IMAGES:
-        sheets = board_sheet_groups(len(names))
-        if sheets != data.get("assetSheets") or [a["number"] for a in data["assets"]] != list(range(1, len(names)+1)):
-            raise Problem("剧本资产图表与所选清单不一致，请重新生成剧本。", 409)
+    if len(names) > INLINE_IMAGES:
+        sheets = reference_sheet_groups(data)
+        if sheets != data.get("assetSheets") or (planning and [a["number"] for a in data["assets"]] != list(range(1, len(names)+1))):
+            raise Problem("参考图表与所选素材清单不一致，请重新创建任务。", 409)
         context["assetSheets"] = sheets
-        context["assetLayout"] = "按 assetSheets 的页序读图。每格左上角的 #N 是全片统一的 assets.number。同页各格是独立的原始资产。"
+        context["assetLayout"] = ("按 assetSheets 的页序读图。每格左上角的 #N 对应 referenceLabels 中第 N 张原图。"
+                                  "同页各格是独立素材。分镜画面和提示词使用各素材的名称。")
+        if planning:
+            context["assetLayout"] += "每格的编号也是 assets.number，填写 images 时沿用这个编号。"
     command = folder / ".qwen/commands/studio-task.md"
     if command.is_file():
         # Multimodal ACP clients may forward the slash command literally. Ship the actual
@@ -167,7 +178,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if "versionReferences" in data:
         context["versionReferences"] = [{k:v for k,v in row.items() if k != "file"} for row in versions]
     if videos:
-        context["historyLayout"] = "本镜参考图依 referenceLabels 排列。历史画面表依 sheet 编号，row 从上到下，每行从左到右为开头、中段和收尾。"
+        ref_order = "本镜参考图表按 assetSheets 页序排列。" if sheets else "本镜参考图依 referenceLabels 排列。"
+        context["historyLayout"] = ref_order + "历史画面表依 sheet 编号，row 从上到下，每行从左到右为开头、中段和收尾。"
         if versions:
             context["historyLayout"] += " 前镜与本镜各版本按各自的 sheet、row 定位。带有「本镜历史版本」的行供对照本镜原有画面。"
     if neighbors:
@@ -216,7 +228,7 @@ def visual_turns(text, parts):
     if len(parts)-1 <= INLINE_IMAGES:
         return [final]
     context = json.loads(parts[0]["resource"]["text"])
-    split = 1+len(context["referenceLabels"])
+    split = 1 + len(context.get("assetSheets") or context["referenceLabels"])
     neighbors = context.get("frameNeighbors", {})
     labels = [label for side, label in (("previous", "前镜尾帧"), ("next", "后镜首帧")) if neighbors.get(side)]
     end = len(parts) - len(labels)
@@ -232,7 +244,9 @@ def visual_turns(text, parts):
         instruction = (f"先观察并记住{label} {start+1} 至 {start+len(batch)}，{layout}"
                        "本轮只确认收到资料并结束回复，等待工作台发送本镜的创作指令。\n" + json.dumps(rows, ensure_ascii=False))
         turns.append([{"type":"text","text":instruction}, *batch])
-    context["historyLayout"] = f"{label}已在本会话前置消息中依序发送。本条消息所附图片按 referenceLabels 排列。"
+    if sheets:
+        order = "assetSheets 页序" if context.get("assetSheets") else "referenceLabels 顺序"
+        context["historyLayout"] = f"{label}已在本会话前置消息中依序发送。本条消息的参考图按 {order} 排列。"
     if frames and split - 1 + len(frames) > INLINE_IMAGES:
         note = "本批最后的单帧图片依次为" + "、".join(labels) + "。记住切点的动作与构图。"
         if turns and len(turns[-1]) - 1 + len(frames) <= INLINE_IMAGES:

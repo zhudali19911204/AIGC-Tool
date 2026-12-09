@@ -104,7 +104,10 @@ def voice_prompt(request):
         return "", []
     lines = ["人物对白，样音仅提供音色。保留画面环境声，按分镜台词生成新语音。"]
     for role in cast:
-        image = f"（图{role['image']}中的人物）" if role.get("image") else ""
+        image = ""
+        if role.get("image"):
+            ref = f"素材 #{role['image']}" if request.get("assetSheets") else f"图{role['image']}"
+            image = f"（{ref}中的人物）"
         lines.append(f"「{role['speaker']}」{image}说话时，音色参考音频{voices.index(role['voice']) + 1}。")
     if len(cast) == 1:
         lines.append(f"未标明说话人的台词由「{cast[0]['speaker']}」说出。")
@@ -156,6 +159,21 @@ def image_media(folder, names, kind="reference_image"):
     return {"type": kind, "url": f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")}
 
 
+def sheet_images(folder, request, slots):
+    refs, labels = request["refs"], request.get("referenceLabels", [])
+    groups = request.get("assetSheets")
+    if (len(labels) != len(refs) or not isinstance(groups, list) or not 1 <= len(groups) <= slots
+            or not all(isinstance(page, list) and page and all(type(n) is int for n in page) for page in groups)
+            or [n for page in groups for n in page] != list(range(1, len(refs) + 1))):
+        raise ValueError("参考图表未完整覆盖本次选图，请重新准备任务。")
+    media = []
+    guide = ["分镜中的图N指参考图表中标有 #N 的素材格。按各格素材的外观拍摄，每格独立，成片中省略图表的编号、边框和排版。"]
+    for i, numbers in enumerate(groups, 1):
+        media.append(image_media(folder, [f"board-assets-{i}.jpg"]))
+        guide.append(f"第{i}张图表包含" + "、".join(f"#{n} {labels[n-1]}" for n in numbers) + "。")
+    return media, guide
+
+
 def matched_images(folder, request):
     neighbors = request.get("frameNeighbors", {})
     if not neighbors.get("previous"):
@@ -164,24 +182,29 @@ def matched_images(folder, request):
     if neighbors.get("next"):
         anchors.append(("next-frame.jpg", "last_frame", "后镜首帧", "结束时的构图与动作落点"))
     refs, labels = request.get("refs", []), request.get("referenceLabels", [])
-    if len(refs) != len(labels) or len(refs) > 10:
+    if len(refs) != len(labels) or (len(refs) > 10 and not request.get("packReferences")):
         raise ValueError("本镜参考图和名称不匹配或超过 10 张，请重新选择。")
     if not refs:
         return [image_media(folder, [name], kind) for name, kind, _, _ in anchors], ""
-    media, guide = [], []
     slots = 10 - len(anchors)
-    for i in range(min(slots, len(refs))):
-        end = len(refs) if i == slots - 1 else i + 1
-        media.append(image_media(folder, refs[i:end]))
-        if end == i + 1:
-            guide.append(f"图{i+1}对应{labels[i]}。")
-        else:
-            guide.append(f"图{i+1}从左到右分别为{'、'.join(labels[i:end])}，每格是一项独立素材。")
+    packed = len(refs) > 10
+    if packed:
+        media, guide = sheet_images(folder, request, slots)
+    else:
+        media, guide = [], []
+        for i in range(min(slots, len(refs))):
+            end = len(refs) if i == slots - 1 else i + 1
+            media.append(image_media(folder, refs[i:end]))
+            if end == i + 1:
+                guide.append(f"图{i+1}对应{labels[i]}。")
+            else:
+                guide.append(f"图{i+1}从左到右分别为{'、'.join(labels[i:end])}，每格是一项独立素材。")
     guide.append("按所选人物图保持面貌和服装，按场景图保持空间布局，按道具图保持物件的外形与材质。" +
                  ("片段内按分镜时间码切镜。" if request.get("kind") == "segment" else "成片使用单一连续画面。"))
     for name, _, role, purpose in anchors:
         media.append(image_media(folder, [name]))
-        guide.append(f"图{len(media)}为{role}，参照它安排本镜{purpose}。")
+        source = f"输入的第{len(media)}张图片" if packed else f"图{len(media)}"
+        guide.append(f"{source}为{role}，参照它安排本镜{purpose}。")
     return media, "".join(guide)
 
 
@@ -201,6 +224,9 @@ def payload(folder, request, links=None):
         media, guide = matched_images(folder, request)
         if guide:
             src["prompt"] += "\n" + guide
+    elif len(request.get("refs", [])) > 10:
+        media, guide = sheet_images(folder, request, 10)
+        src["prompt"] += "\n" + "".join(guide)
     else:
         media = [image_media(folder, [name]) for name in request.get("refs", [])]
     if voices:

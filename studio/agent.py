@@ -19,7 +19,7 @@ from threading import RLock, Thread
 from .chat import Conversation, transcript
 from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, DEFAULT_SIZES, SIZES, CharacterPromptProblem,
                      add_asset, asset_fields, board_shot_assets, character_voice, describe_assets, prompt_characters)
-from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segments, shot_optimization, voice_profiles, wan_cast
+from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segment_insert, segments, shot_optimization, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, edit_shot, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
 from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
@@ -254,6 +254,8 @@ class Agent:
         single_video = kind == "video"
         if kind in ("prompt", "optimize", "video") and shot:
             meta["kind"] = kind
+            if shot.get("packReferences"):
+                meta["packReferences"] = True
             meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
             neighbors = continuity.adjacent_versions(project, sid)
             next_head = neighbors["next"] if meta["previousShots"] else None
@@ -293,6 +295,8 @@ class Agent:
         if not 2 <= duration <= 30:
             raise Problem("万相单次支持 2–30 秒，请在分镜工作台按片段生成。")
         parts = [project["style"]] if project["style"] else []
+        reference_names = {}
+        pack_references = any(s.get("packReferences") for s in shots)
         start = 0
         for s in shots:
             core = s["prompt"] or "。".join(filter(None, (s["visual"], s["camera"])))
@@ -302,15 +306,25 @@ class Agent:
                 core = "依据剧本和衔接画面，从前镜正在进行的动作继续拍摄。"
             if not core:
                 raise Problem("请先填写镜头画面或万相提示词。")
-            labels = []
-            for file, label in shot_references(project, s):
+            labels, numbers = [], {}
+            for i, (file, label) in enumerate(shot_references(project, s), 1):
                 if file not in refs:
                     refs.append(file)
-                labels.append(f"{label}参考图{refs.index(file) + 1}。")
+                names = reference_names.setdefault(file, [])
+                if label not in names:
+                    names.append(label)
+                index = refs.index(file) + 1
+                numbers[str(i)] = f"图{index}"
+                labels.append(f"{label}参考图{index}。")
+            if pack_references:
+                core = segments.bind_image_numbers(core, numbers)
             parts.append(f"[{start}–{start + s['duration']}秒] {core} " + "".join(labels))
             start += s["duration"]
-        if len(refs) > 10:
-            raise Problem("单个万相任务最多可引用 10 张图片。")
+        if len(refs) > INLINE_IMAGES:
+            if not pack_references:
+                raise Problem("单个万相任务最多可引用 10 张图片。")
+            meta.update(kind=kind, packReferences=True, has_reference=True,
+                        referenceLabels=["、".join(reference_names[file]) for file in refs])
         meta.update(prompt="\n".join(parts), duration=duration)
         if len(meta["prompt"]) > 20000:
             raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
@@ -339,7 +353,7 @@ class Agent:
             except FileNotFoundError as exc:
                 raise Problem(f"找不到图{index} 的本地文件，请重新选择这张参考图。", 422) from exc
             meta["refs"].append(name)
-        if meta.get("kind") in ("prompt", "optimize") or meta.get("requireContinuityPrompt"):
+        if meta.get("kind") in ("prompt", "optimize", "insert_segment") or meta.get("requireContinuityPrompt"):
             rows = [*meta.get("previousShots", []), *meta.get("versionReferences", [])]
             continuity.write_sheets(folder, rows, self.store.asset, self.store.root / "cache/continuity")
             for side, source in meta.get("frameNeighbors", {}).items():
@@ -348,7 +362,7 @@ class Agent:
                     shutil.copyfile(frame, folder / f"{side}-frame.jpg")
         if meta.get("kind") == "autocut":
             autocut.write_sheets(self.store, folder, meta)
-        if meta.get("kind") in ("board", "quick") and len(refs) > INLINE_IMAGES:
+        if len(refs) > INLINE_IMAGES and (meta.get("kind") in ("board", "quick", "insert_segment") or meta.get("packReferences")):
             write_board_sheets(folder, meta)
         atomic_json(folder / "input.json", meta)
 
@@ -358,7 +372,7 @@ class Agent:
         spec = self.providers()
         provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
                     "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-        if kind in ("prompt", "optimize", "quick", "autocut") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
+        if kind in ("prompt", "optimize", "insert_segment", "quick", "autocut") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
             provider["generationConfig"] = {"modalities": {"image": True}}
         atomic_json(commands.parent / "settings.json", {
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
@@ -397,13 +411,19 @@ class Agent:
         return "cmd.exe /d /c " + name + ".cmd"
 
     def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None,
-               match_frames=None, optimization=None):
+               match_frames=None, optimization=None, insertion=None):
         if kind == "lipsync":
             raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
             p = self.store.get(con, pid, revision)
             draft = p
             roles, changes = [], {}
+            if kind == "insert_segment":
+                if sid is not None or not isinstance(insertion, dict):
+                    raise Problem("请选择片段插入位置和时长。")
+                insert_assets = selected_assets(con, insertion.get("assetIds", []), p["shotAssets"], max_count=None)
+            elif insertion is not None:
+                raise Problem("插入位置仅适用于追加片段草案。")
             if optimization is not None and kind != "optimize":
                 raise Problem("优化选项仅用于镜头优化任务。")
             if match_frames is not None:
@@ -435,7 +455,9 @@ class Agent:
                     if not p.get("script"):
                         raise Problem("当前项目没有可拆分的剧本。")
                     draft["sourceScript"] = p["script"]
-        if kind == "autocut":
+        if kind == "insert_segment":
+            meta, refs, command = segment_insert.prepare(self.store, p, insertion, insert_assets)
+        elif kind == "autocut":
             if sid or not export.ffmpeg():
                 raise Problem("AI 剪辑需要项目视频和 FFmpeg，请检查本机导出组件。", 422)
             meta, refs, command = autocut.prepare(p, edit), [], autocut.COMMAND
@@ -495,8 +517,11 @@ class Agent:
             else:
                 self.write_run(prepared, kind, meta, refs, command)
             message = "正在准备生成配乐" if kind == "music" else "等待 Qwen Code 交互会话"
+            asset_ids = draft["briefAssetIds"] if kind == "board" else None
+            if kind == "insert_segment":
+                asset_ids = [a["id"] for a in insert_assets]
             jid = self.store.add_job(pid, sid, kind, message, expected=p["revision"], prepared=prepared,
-                                     brief_assets=draft["briefAssetIds"] if kind == "board" else None,
+                                     brief_assets=asset_ids,
                                      voice_cast=roles, line_changes=changes,
                                      segment_shots=[s["id"] for s in meta["plannedShots"]] if kind == "segment" else None)
         try:
@@ -506,7 +531,7 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles or kind in ("autocut", "segment"):
+            if roles or kind in ("autocut", "segment", "insert_segment"):
                 return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
@@ -631,7 +656,7 @@ class Agent:
             task_settings = read_json(settings)
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
-            visual_job = job["kind"] in ("prompt", "optimize", "quick", "autocut") or bool(job["brief_assets"]) or (
+            visual_job = job["kind"] in ("prompt", "optimize", "insert_segment", "quick", "autocut") or bool(job["brief_assets"]) or (
                 job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")) or (
                 job["kind"] in ("video", "segment") and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
@@ -790,6 +815,9 @@ class Agent:
                             self.cut_result_stamps[jid] = stamp
                     return
             if cut or not result.is_file():
+                if job["kind"] == "insert_segment" and job["status"] == "ready":
+                    self.store.set_job(jid, "paused", "等待会话写入最新的追加草案。", expected="ready")
+                    return
                 if job["kind"] == "lipsync":
                     if job["status"] == "running" and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
                         self.store.set_job(jid, "paused", "旧版任务已停止，可查看原对话。", expected="running")
@@ -936,6 +964,8 @@ class Agent:
                                     **manifest.get("boardDraft", {}))
                         if assets:
                             data["assetLabels"] = {a["id"]: f"{a['category']}「{a['name']}」" for a in assets}
+                    elif job["kind"] == "insert_segment":
+                        data = segment_insert.draft(read_json(folder / "input.json"), out)
                     elif job["kind"] == "optimize":
                         data = shot_optimization.draft(read_json(folder / "input.json"), out)
                     else:
@@ -963,7 +993,7 @@ class Agent:
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 # The agent may still be writing or correcting its file.
                 segment_board = job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")
-                if job["status"] != "ready" or segment_board or job["kind"] == "optimize" or isinstance(exc, CharacterPromptProblem):
+                if job["status"] != "ready" or segment_board or job["kind"] in ("optimize","insert_segment") or isinstance(exc, CharacterPromptProblem):
                     message = f"等待会话补全结果：{str(exc)[:160]}"
                     if job["status"] != "paused" or job["message"] != message:
                         saved_draft = job["result"] if job["kind"] in ("board", "prompt", "optimize") else None
@@ -974,11 +1004,24 @@ class Agent:
             self.sync(self.store.job(jid))
         with self.store.db(write=True) as con:
             job = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+            if job and job["kind"] == "insert_segment" and job["status"] == "done":
+                if source_digest == json.loads(job["result"])["sourceDigest"]:
+                    return self.store.get(con, job["project"])
+                raise Problem("这条追加草案已经导入。", 409)
             if not job or job["status"] != "ready":
                 raise Problem("当前没有待采用的草案。", 409)
             p = self.store.get(con, job["project"])
             out = json.loads(job["result"])
-            if job["kind"] == "board":
+            imported = None
+            if job["kind"] == "insert_segment":
+                if source_digest != out["sourceDigest"]:
+                    raise Problem("追加草案已更新，请重新预览后导入。", 409)
+                spec = read_json(self.store.root / "runs" / jid / "input.json")
+                ids = json.loads(job["brief_assets"] or "[]")
+                assets = selected_assets(con, ids, ids, max_count=None)
+                number = segment_insert.apply(self.store, p, spec, out, assets)
+                imported = {"segment":number, "shotIds":[s["id"] for s in out["shots"]], "sourceDigest":source_digest}
+            elif job["kind"] == "board":
                 if source_digest is not None and source_digest != out.get("sourceDigest"):
                     raise Problem("剧本或片段规划已更新，请重新预览后采用。", 409)
                 if "boardBrief" in out:
@@ -1032,5 +1075,9 @@ class Agent:
                     shot.pop("promptContext", None)
             self.store.put(con, p)
             result = json.dumps({"project": p["id"]}) if job["kind"] == "board" else None
-            con.execute("UPDATE jobs SET status='done',message='已采用',result=? WHERE id=?", (result, jid))
+            message = "已采用"
+            if imported:
+                result = json.dumps(imported)
+                message = f"已导入片段 {imported['segment']} · {len(imported['shotIds'])} 个分镜"
+            con.execute("UPDATE jobs SET status='done',message=?,result=? WHERE id=?", (message, result, jid))
             return p

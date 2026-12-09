@@ -405,7 +405,8 @@ class Store:
                 if busy:
                     raise Problem("这个片段已有生成任务，请在「任务与导出」查看或继续原任务。", 409)
             if brief_assets:
-                selected_assets(con, brief_assets, project["briefAssetIds"], max_count=None)
+                retained = project["shotAssets"] if kind == "insert_segment" else project["briefAssetIds"]
+                selected_assets(con, brief_assets, retained, max_count=None)
             if line_changes:
                 for shot_id, line in line_changes.items():
                     shot_by_id(project, shot_id)["line"] = line

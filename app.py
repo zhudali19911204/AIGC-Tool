@@ -217,9 +217,9 @@ def create_app(data_dir):
                 json_each(p.body,'$.briefAssetIds') a WHERE a.value=? LIMIT 1""", (aid,)).fetchone()
             if brief:
                 raise Problem(f"「{brief[0]}」的创作简报仍在使用这张图。可先归档，或从简报移除并保存。", 409)
-            if con.execute("""SELECT 1 FROM jobs j, json_each(j.brief_assets) a WHERE j.kind='board'
+            if con.execute("""SELECT 1 FROM jobs j, json_each(j.brief_assets) a WHERE j.kind IN ('board','insert_segment')
                               AND j.status NOT IN ('closed','done') AND a.value=? LIMIT 1""", (aid,)).fetchone():
-                raise Problem("剧本草案正在使用这张资产图，可以先归档。", 409)
+                raise Problem("分镜草案正在使用这张资产图，可以先归档。", 409)
             pending = con.execute("""SELECT 1 FROM projects p JOIN jobs j ON j.id=json_extract(p.body,'$.quickJob'),
                                      json_each(p.body,'$.quickAssets') a WHERE a.value=?
                                      AND j.status NOT IN ('closed','done') LIMIT 1""", (aid,)).fetchone()
@@ -374,7 +374,7 @@ def create_app(data_dir):
                     p.pop("musicPrompt", None)
             elif mode == "reference":
                 shot = shot_by_id(p, sid)
-                if len(shot.get("assetIds", [])) >= 10:
+                if not shot.get("packReferences") and len(shot.get("assetIds", [])) >= 10:
                     raise Problem("该镜头已使用 10 张资产图，请先移除一张再添加参考图。")
                 shot["reference"] = key
             else:
@@ -396,7 +396,7 @@ def create_app(data_dir):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
-                           d.get("matchFrames"), d.get("optimization"))
+                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"))
         return jsonify(id=jid), 201
 
     @app.get("/api/projects/<pid>/jobs")
@@ -421,7 +421,7 @@ def create_app(data_dir):
         job = store.archived_job(jid)
         folder = store.root / "runs" / jid
         draft = history.result_fields(job.get("result"))
-        if job["kind"] in ("board", "prompt") and not (draft.get("script") or draft.get("prompt")):
+        if job["kind"] in ("board", "insert_segment", "prompt") and not (draft.get("script") or draft.get("prompt")):
             draft = history.saved_result(folder)
         try:
             messages = transcript(folder)["messages"]

@@ -75,20 +75,23 @@ def check_images(shots):
 
 def layout(project):
     groups, files, previous = [], set(), None
+    was_packed = False
     assets = project.get("shotAssets", {})
     for shot in project["shots"]:
         refs = {assets.get(aid, {}).get("file", aid) for aid in shot.get("assetIds", [])}
         if shot.get("reference"):
             refs.add(shot["reference"])
         mark = shot.get("segment")
-        if (not groups or (mark is not None and mark != previous)
-                or groups[-1]["duration"] + shot["duration"] > MAX_SECONDS or len(files | refs) > MAX_IMAGES):
+        packed = mark is not None and bool(shot.get("packReferences"))
+        if (not groups or (mark is not None and mark != previous) or packed != was_packed
+                or groups[-1]["duration"] + shot["duration"] > MAX_SECONDS
+                or (not packed and len(files | refs) > MAX_IMAGES)):
             groups.append({"number": len(groups) + 1, "duration": 0, "shotIds": []})
             files = set()
         groups[-1]["shotIds"].append(shot["id"])
         groups[-1]["duration"] += shot["duration"]
         files.update(refs)
-        previous = mark
+        previous, was_packed = mark, packed
     return groups
 
 
@@ -111,6 +114,10 @@ def fingerprint(project, shots, edges):
     return continuity.signature([*rows, {"edges":edges, **{k:project[k] for k in ("ratio","quality","style")}}])
 
 
+def bind_image_numbers(text, numbers):
+    return re.sub(r"(?:参考图|(?<!构)图)\s*([1-9]\d*)", lambda m: numbers.get(m[1], m[0]), text)
+
+
 def prepare(store, project, sid, meta, match):
     group, shots = members(project, sid)
     if group["duration"] < 2:
@@ -123,8 +130,8 @@ def prepare(store, project, sid, meta, match):
     lines = ["按以下片内时间码依次呈现各分镜，保留指定的景别变化、台词和切镜。各镜描述内部的时间从该镜起点计。", project["style"]]
     start = 0
     for i, shot in enumerate(shots, 1):
-        bindings, image_numbers = [], []
-        for file, label in shot_references(project, shot):
+        bindings, image_numbers = [], {}
+        for local_number, (file, label) in enumerate(shot_references(project, shot), 1):
             if label == "本镜外观":
                 label = f"「{shot['title']}」外观参考"
             if file not in refs:
@@ -134,15 +141,13 @@ def prepare(store, project, sid, meta, match):
             if label not in labels[index]:
                 labels[index].append(label)
             bindings.append(label if match else f"{label}参照图{index+1}")
-            image_numbers.append(label if match else f"图{index+1}")
+            image_numbers[str(local_number)] = label if match else f"图{index+1}"
         details = list(dict.fromkeys(v for v in (shot["visual"], shot["camera"], shot["prompt"]) if v))
         if not details and not bindings:
             raise Problem(f"请先填写分镜「{shot['title']}」的画面或提示词。")
         end = start + shot["duration"]
         line = f"第{i}镜 [{start}–{end}秒] {shot['title']}。"
-        content = re.sub(r"(?:参考图|图)\s*([1-9]\d*)",
-                         lambda m: image_numbers[int(m[1])-1] if len(m[1]) <= 2 and int(m[1]) <= len(image_numbers) else m[0],
-                         "。".join(details))
+        content = bind_image_numbers("。".join(details), image_numbers)
         line += "。".join([*bindings, content])
         if shot["prompt"] and shot.get("promptContext") == {"refineText": hashlib.sha256(shot["prompt"].encode()).hexdigest()}:
             line += "\n当前画面描述和运镜已修订，按这两项拍摄，沿用原提示词中与新调度一致的细节。"
@@ -162,6 +167,8 @@ def prepare(store, project, sid, meta, match):
                 referenceLabels=["、".join(names) for names in labels],
                 contextId=continuity.signature([*history, {"segment":signature}]),
                 requireContinuityPrompt=bool(history or edges["next"] or match))
+    if len(refs) > MAX_IMAGES:
+        meta["packReferences"] = True
     if any(edges.values()):
         meta["frameNeighbors"] = edges
     if match:

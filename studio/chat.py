@@ -12,7 +12,7 @@ from queue import SimpleQueue
 
 from .assets import board_shot_assets
 from .store import Problem
-from . import segments, shot_optimization
+from . import segment_insert, segments, shot_optimization
 from .vision import pending_part, prompt_attachments, visual_turns
 from .wan_tool import atomic_json, prompt_name_issue
 
@@ -307,6 +307,8 @@ class Conversation:
                 return
             if manifest["kind"] == "optimize":
                 shot_optimization.draft(manifest, draft)
+            elif manifest["kind"] == "insert_segment":
+                segment_insert.draft(manifest, draft)
             elif manifest["kind"] == "prompt":
                 issue = prompt_name_issue(draft.get("prompt"), manifest["promptCharacters"])
                 if issue:
@@ -395,7 +397,7 @@ class Conversation:
             if add_context:
                 self.sent_visual_context = True
             if add_context and text == "/studio-task":
-                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
+                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize", "insert_segment") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
                     self.draft_to_check = data
                 if stage:
                     text = f"根据前段实际视频续写第 {int(stage.parent.name[5:])} 段提示词"
@@ -409,6 +411,12 @@ class Conversation:
                     text = f"AI 自动剪辑 · 已附 {len(data['sources'])} 段素材的画面与时间码"
                 elif data.get("kind") == "segment":
                     text = f"生成片段 {data['segmentNumber']} · {len(data['plannedShots'])} 个分镜 · {data['duration']} 秒"
+                elif data.get("kind") == "insert_segment":
+                    text = f"规划追加片段 · 插入第 {data['insertNumber']} 段 · {data['target']} 秒"
+                    if data["assets"]:
+                        text += f" · 已附 {len(data['assets'])} 张参考图"
+                    if data["notes"]:
+                        text += "\n" + data["notes"]
                 elif data.get("kind") == "optimize":
                     opts = data["optimization"]
                     text = "优化" + "、".join(shot_optimization.LABELS[k] for k in opts["fields"])

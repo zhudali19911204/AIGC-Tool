@@ -199,6 +199,13 @@ dialog:has(#cut-editor){width:min(720px,94vw)}.cut-toolbar,.cut-add,.cut-control
 .segment-plan{list-style:none;padding:0;margin:10px 0 14px;max-height:180px;overflow:auto}
 .segment-plan li{display:flex;align-items:baseline;gap:12px;padding:4px 0;font-size:13px}
 .segment-plan span{min-width:58px;font-variant-numeric:tabular-nums}
+.segment-insert-actions{display:flex;gap:12px;margin-top:8px}.segment-insert-actions .text-btn{padding:2px 0;font-size:12px}
+.insert-position{margin:0 0 6px;font-weight:650}.insert-neighbors{display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:12px}
+.insert-assets{margin:12px 0}.insert-assets summary{cursor:pointer}.insert-assets small,.insert-shot small{color:var(--muted);font-weight:400}
+.insert-assets .library-search{margin:8px 0}.insert-assets .picker-grid{max-height:230px;overflow:auto}
+#dialog:has(.insert-preview){width:min(720px,calc(100vw - 32px))}.insert-shot{border-top:1px solid var(--line);margin-top:12px}
+.insert-shot h3{display:flex;align-items:baseline;gap:10px;font-size:14px}.insert-shot dl{display:grid;grid-template-columns:5em 1fr;gap:6px 12px}
+.insert-shot dt{color:var(--muted)}.insert-shot dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .optimization-take{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;border:1px solid var(--line);border-radius:6px;cursor:pointer}
 .optimization-take input{margin:0;accent-color:var(--accent)}
 #dialog:has(.optimization-preview){width:min(840px,calc(100vw - 32px))}

@@ -192,6 +192,55 @@ def main():
                 board = next(j for j in store.jobs(pid) if j["kind"] == "board")
                 source = json.loads((store.root/"runs"/board["id"]/"input.json").read_text("utf8"))
                 assert source["sourceScript"] == store.read(pid)["script"]
+                props = []
+                with store.db(write=True) as db:
+                    for i in range(11):
+                        aid = uid()
+                        file = f"media/{aid}.png"
+                        Image.new("RGB",(96,96),(20+i*10,120,75)).save(store.asset(file))
+                        add_asset(db,aid,dict(name=f"车灯{i+1:02}",category="prop",prompt="车灯外观"),file,"测试")
+                        props.append(aid)
+                store.update(pid,lambda p:p.update(briefAssetIds=props))
+                click('#nav [data-page=board]')
+                click(f'.shot-card[data-id="{after["id"]}"]')
+                click(f'[data-do=insert-segment][data-anchor="{before["id"]}"][data-side=before]')
+                wait("document.querySelector('#segment-insertion .insert-position')?.textContent==='片段 1 之前'")
+                wait("document.querySelector('#segment-insertion [data-count]').textContent==='已选 11 张'")
+                click('dialog [data-do=close]')
+                click(f'[data-do=insert-segment][data-anchor="{before["id"]}"][data-side=after]')
+                wait("document.querySelector('#segment-insertion .insert-position')?.textContent==='片段 1 与片段 2 之间'")
+                js("document.querySelector('#segment-insertion [name=notes]').value='补一个停车场的转场'")
+                click('#segment-insertion summary')
+                click(f'#segment-insertion input[value="{props[0]}"]')
+                scene = next(a for a in store.read(pid)["shotAssets"].values() if a["category"]=="scene")
+                click(f'#segment-insertion input[value="{scene["id"]}"]')
+                wait("document.querySelector('#segment-insertion [data-count]').textContent==='已选 11 张'")
+                js("const s=document.querySelector('#segment-insertion [type=search]');s.value='车灯';s.dispatchEvent(new Event('input',{bubbles:true}))")
+                click('#segment-insertion [data-select-assets]')
+                wait("document.querySelector('#segment-insertion [data-count]').textContent==='已选 12 张'")
+                click('dialog [data-do=plan-insertion]')
+                wait("!document.querySelector('#chat-view').hidden")
+                insert = next(j for j in store.jobs(pid) if j["kind"]=="insert_segment")
+                run = store.root/"runs"/insert["id"]
+                spec = json.loads((run/"input.json").read_text("utf8"))
+                assert spec["notes"]=="补一个停车场的转场" and {a["id"] for a in spec["assets"]}=={*props,scene["id"]}
+                plan = {"contextId":spec["contextId"], "script":"、".join(a["name"] for a in spec["assets"])+"逐渐亮起。", "shots":[
+                    {"title":name,"visual":"车灯逐渐亮起","camera":"低机位","line":"","duration":3,
+                     "prompt":"公司停车场里车灯亮起。","images":list(range(1,13)) if name=="灯光" else [1]} for name in ("灯光","远景")]}
+                wan_tool.atomic_json(run/"result.json",plan)
+                click(f'#chat-result [data-do=review][data-id="{insert["id"]}"]')
+                wait("document.querySelectorAll('dialog[open] .insert-shot').length===2")
+                assert "公司停车场里车灯亮起" in js("document.querySelector('.insert-preview').textContent")
+                assert "已用 12 张参考图" in js("document.querySelector('.insert-preview').textContent")
+                assert len(store.read(pid)["shots"])==4
+                click('dialog [data-do=adopt]')
+                wait("!document.querySelector('dialog').open && document.querySelectorAll('.segment-group').length===4")
+                wait("document.querySelector('.shot-card.selected .shot-title')?.textContent==='灯光'")
+                assert js("document.querySelector('.shot-card.selected').closest('.segment-group').getAttribute('aria-label')")=="片段 2"
+                assert store.read(pid)["shots"][3]["id"]==middle["id"]
+                click('[data-do=generate]')
+                wait("document.querySelectorAll('dialog[open] .prompt-refs img').length===12")
+                assert "仅发起一次万相生成" in js("document.querySelector('dialog .modal-copy').textContent")
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
@@ -206,7 +255,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: grouped generation, cross-segment frame selection, shot optimization, original segment playback and script planning")
+        print("PASS: grouped generation, cross-segment frames, optimization, original playback, script planning and AI segment insertion")
 
 
 if __name__ == "__main__":
