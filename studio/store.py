@@ -188,6 +188,10 @@ class Store:
             if "voice" not in {r["name"] for r in con.execute("PRAGMA table_info(image_assets)")}:
                 con.execute("ALTER TABLE image_assets ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
             con.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated TEXT NOT NULL)")
+            con.execute("""CREATE TABLE IF NOT EXISTS scene_views
+                        (id TEXT PRIMARY KEY, scene TEXT NOT NULL, name TEXT NOT NULL, file TEXT NOT NULL UNIQUE)""")
+            con.execute("CREATE INDEX IF NOT EXISTS scene_views_parent ON scene_views(scene)")
+            self.remove_unused_scene_views(con)
             con.execute("CREATE TABLE IF NOT EXISTS quick_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, job TEXT NOT NULL UNIQUE)")
             con.execute("""CREATE TABLE IF NOT EXISTS voice_profiles (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, model TEXT NOT NULL, digest TEXT NOT NULL,
@@ -251,6 +255,7 @@ class Store:
     @staticmethod
     def with_shot_assets(con, project):
         from .segments import layout
+        from . import staging
         ids = {aid for shot in project["shots"] for aid in shot.setdefault("assetIds", [])}
         ids.update(project.setdefault("briefAssetIds", []))
         project["shotAssets"] = {}
@@ -258,14 +263,15 @@ class Store:
             # Saved briefs and shots keep their images when a library asset is archived.
             rows = con.execute("SELECT * FROM image_assets WHERE id IN (SELECT value FROM json_each(?))",
                                (json.dumps(sorted(ids)),))
-            project["shotAssets"] = {r["id"]: dict(r) for r in rows}
+            project["shotAssets"] = {a["id"]: a for a in staging.with_views(con, [dict(r) for r in rows])}
         project["segments"] = layout(project)
+        staging.populate(project)
         return project
 
     def put(self, con, project):
         project["revision"] += 1
         project["updated"] = now()
-        body = {k: v for k, v in project.items() if k not in ("shotAssets", "segments")}
+        body = {k: v for k, v in project.items() if k not in ("shotAssets", "segments", "stageState")}
         con.execute("INSERT OR REPLACE INTO projects VALUES(?,?,?)",
                     (project["id"], json.dumps(body, ensure_ascii=False), project["updated"]))
         return self.with_shot_assets(con, project)
@@ -362,6 +368,16 @@ class Store:
             raise Problem("素材地址无效。", 404)
         return (self.resources / "web" if key.startswith("demo/") else self.root) / key
 
+    def remove_unused_scene_views(self, con):
+        rows = con.execute("""SELECT id,file FROM scene_views v
+                              WHERE NOT EXISTS (SELECT 1 FROM image_assets a WHERE a.id=v.scene)""").fetchall()
+        for row in rows:
+            try:
+                self.asset(row["file"]).unlink(missing_ok=True)
+            except OSError:
+                continue  # WebView may still have the preview open. Retry on startup.
+            con.execute("DELETE FROM scene_views WHERE id=?", (row["id"],))
+
     def jobs(self, pid):
         with self.db() as con:
             if not con.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
@@ -397,12 +413,20 @@ class Store:
             raise Problem("已有同一音轨的生成任务，请在「任务与导出」查看或继续原任务。", 409)
 
     def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None, export_mix=None,
-                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None, video_inputs=None):
+                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None, video_inputs=None, scene_check=None,
+                scene_snapshot=None):
         jid = uid()
         with self.db(write=True) as con:
             project = self.get(con, pid, expected)
             if sid is not None:
                 shot_by_id(project, sid)
+            if scene_check:
+                pending = con.execute("SELECT id FROM jobs WHERE project=? AND kind='scene_check' AND status='running'", (pid,))
+                for row in pending:
+                    path = self.root / "runs" / row["id"] / "input.json"
+                    saved = history.saved_document(path)
+                    if saved.get("contextId") == scene_check["contextId"] and saved.get("intent") == scene_check["intent"]:
+                        return row["id"]
             if kind in ("music", "speech"):
                 self.check_audio_job(con, pid, sid, kind)
             if segment_shots:
@@ -419,6 +443,10 @@ class Store:
                 for shot_id, line in line_changes.items():
                     shot_by_id(project, shot_id)["line"] = line
                 self.put(con, project)
+            if scene_snapshot is not None:
+                from . import staging
+                if scene_snapshot != staging.snapshot(project, staging.targets(project,kind,sid)):
+                    raise Problem("机位资料已更新，请按当前场景重新生成。", 409)
             if export_mix is not None and (export_mix != project.get("audioMix") or
                                            narration_source is not None and narration_source != project.get("narrationSource")):
                 project["audioMix"] = export_mix

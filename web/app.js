@@ -9,6 +9,7 @@ import {openVoiceSample} from "./recording.js";
 import {mountCasting} from "./casting.js";
 import {insertionForm,previewInsertion} from "./segment-insert.js";
 import {createVideoLibrary} from "./video-library.js";
+import {createStaging,extraSceneRefs} from "./staging.js";
 
 const $=(s)=>document.querySelector(s);
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -42,7 +43,8 @@ const field=(label,content)=>`<label class="field"><span>${label}</span>${conten
 const fieldText=(name,value,attrs="")=>`<input data-field="${name}" value="${esc(value)}" ${attrs}>`;
 const area=(name,value,rows=3,placeholder="")=>`<textarea id="shot-${name}" data-field="${name}" rows="${rows}" maxlength="12000" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`;
 const kinds={board:"生成剧本与分镜",insert_segment:"追加片段分镜",prompt:"生成提示词",optimize:"AI 编写与优化",video:"生成镜头",segment:"生成片段",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
-const reviewLabels={optimize:"预览镜头草案",insert_segment:"预览追加片段"};
+Object.assign(kinds,{scene_check:"检查片段机位",scene_view:"补充场景机位图"});
+const reviewLabels={optimize:"预览镜头草案",insert_segment:"预览追加片段",scene_view:"预览机位图"};
 const statuses={running:"进行中",paused:"待继续",ready:"待采用",done:"已完成",error:"需要处理",closed:"已关闭"};
 
 async function api(path,method="GET",data){
@@ -51,7 +53,7 @@ async function api(path,method="GET",data){
   else if(data!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(data);}
   const response=await fetch(path,opt);
   const v=await response.json().catch(()=>({error:"本机服务没有返回可读的结果。"}));
-  if(!response.ok){const err=Error(v.error||"操作失败，请重试。");err.status=response.status;throw err;}
+  if(!response.ok){const err=Error(v.error||"操作失败，请重试。");err.status=response.status;err.stageShot=v.stageShot;throw err;}
   return v;
 }
 function toast(message){const el=$("#toast");el.textContent=message;el.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove("show"),3700)}
@@ -95,6 +97,8 @@ const library=createLibrary({api,esc,url,button,field,modal,close,toast,fail,pro
     if(!current())return;
     close();await openChat(job.id,"image",image.name.trim());await poll();
   }});
+const staging=createStaging({esc,url,button,field,modal,close,api,toast,project:()=>S.p,shot,update:refreshBoard,
+  openJob:async j=>{await openChat(j.id,j.kind);await poll()}});
 function setProject(p,sid=null){
   if($("#dialog[open] #recording-form"))close();
   projectLoad++;
@@ -358,7 +362,7 @@ function promptRefs(s){
     const a=S.p.shotAssets?.[id];
     if(a)refs.push({file:a.file,name:assetCategories[a.category]+" · "+a.name});
   }
-  return refs;
+  return refs.concat(extraSceneRefs(S.p,s));
 }
 function referenceGallery(refs,label){
   if(!refs.length)return "";
@@ -402,7 +406,7 @@ function continuityPanel(history){
     return `<li><span>${pad(i+1)} · ${esc(s.title)}</span><small>${source}</small></li>`;
   });
   if(next)rows.push(`<li><span>后镜 ${pad(next.number)} · ${esc(next.title)}</span><small>首帧 V${next.version}</small></li>`);
-  const label=next?(history.length?"前后镜连续性参考":"后镜首帧参考"):"前镜连续性参考 · "+history.length+" 镜";
+  const label=next?(history.length?"前后镜参考":"后镜首帧参考"):"前镜参考 · "+history.length+" 镜";
   return `<details class="continuity-panel"><summary>${label}</summary><ol>${rows.join("")}</ol></details>`;
 }
 function segmentButtons(s){
@@ -416,7 +420,7 @@ function inspector(){
   const s=shot(),idx=S.p.shots.findIndex(s=>s.id===S.sid);
   $("#inspector-no").textContent=s?"SHOT "+pad(idx+1):"";
   if(!s){$("#inspector").innerHTML=`<div class="empty">${icon("board")}请选择或添加镜头。</div>`;return}
-  const tabs=[["shot","镜头与提示词"],["takes","版本 "+s.takes.length]].map(([key,n])=>`<button type="button" class="${S.tab===key?"active":""}" aria-pressed="${S.tab===key}" data-do="tab" data-tab="${key}">${n}</button>`).join("");
+  const tabs=[["shot","镜头与提示词"],["advanced","高级"],["takes","版本 "+s.takes.length]].map(([key,n])=>`<button type="button" class="${S.tab===key?"active":""}" aria-pressed="${S.tab===key}" data-do="tab" data-tab="${key}">${n}</button>`).join("");
   let fields="";
   if(S.tab==="shot"){
     fields='<div class="field-grid narrow">'+field("镜头名称",fieldText("title",s.title,'maxlength="120"'))+
@@ -427,7 +431,9 @@ function inspector(){
       button("optimize-shot",kinds.optimize,"subtle","spark",`data-id="${esc(s.id)}"`)+"</div>"+
       area("prompt",s.prompt,4,"可直接填写，也可让 AI 根据画面和运镜编写")+"</div>"+
       field("角色台词 / 旁白（同时用作字幕）",area("line",s.line,2,"填写希望 AI 朗读的话"))+
-      shotSpeechPanel(s,{esc,url,button})+library.shotPanel(s)+continuityPanel(earlierShots(s));
+      shotSpeechPanel(s,{esc,url,button})+library.shotPanel(s);
+  }else if(S.tab==="advanced"){
+    fields=staging.panel(S.p,s,segmentFor(s.id))+continuityPanel(earlierShots(s));
   }else{
     const versions=s.takes.map((v,i)=>{
       const select=v.id===s.selected?'<span class="tag">使用中</span>':`<button class="text-btn" data-do="take" data-id="${v.id}">使用</button>`;
@@ -607,6 +613,22 @@ async function createProject(values,trigger){
 function jobResult(job){
   try{return JSON.parse(job.result)||{}}catch{return {}}
 }
+function cameraActions(job){
+  if(job.kind!=="scene_check"||job.status!=="done")return "";
+  const result=jobResult(job),id=`data-id="${esc(job.id)}"`;
+  let buttons=button("stage-report",result.missing?.length?"查看待补机位":"查看机位检查","light","image",id);
+  const pending=result.missing||[],intent=result.intent;
+  if(intent?.kind){
+    const covered=intent.kind==="video"?!pending.includes(intent.shot):!pending.length;
+    const label=covered?"继续"+({video:"生成当前分镜",rough:"整片试拍",segment:"生成片段"}[intent.kind]):"按现有素材生成";
+    buttons+=button("stage-continue",label,"accent","film",id+` data-check-camera="${covered}"`);
+  }
+  return buttons;
+}
+async function showAdvanced(sid){
+  if(!S.p?.shots.some(s=>s.id===sid))throw Error("这个分镜已移除。");
+  close();S.sid=sid;S.time=startOf(sid);S.tab="advanced";await go("board");
+}
 const historyJob=id=>historyRows?.find(j=>j.id===id)||S.jobs.find(j=>j.id===id);
 function filmActions(job){
   const id=job.id, project=job.resultProject===undefined?jobResult(job).project:job.resultProject;
@@ -671,6 +693,7 @@ function jobsPage(){
     const readOnly=j.archived||j.kind==="lipsync";
     if(!["export","music"].includes(j.kind))buttons+=button(readOnly?"archive-record":"conversation",readOnly?"查看记录":"打开对话","light","",`data-id="${j.id}"`);
     if(!j.archived){
+      buttons+=cameraActions(j);
       if(j.kind==="autocut"&&j.status==="done")buttons+=button("cut-review","预览剪辑方案","accent","film",`data-id="${j.id}"`);
       if(j.status==="ready")buttons+=button("review",reviewLabels[j.kind]||"预览草案","accent","script",`data-id="${j.id}"`);
       if(["paused","error"].includes(j.status)&&j.kind!=="export")buttons+=resumeAction(j);
@@ -730,7 +753,7 @@ async function pollProject(pid,version,quickId){
       if(!current())return;
       S.jobs=jobs;renderNav();
       updateMusicStatus();
-      if(jobs.some(j=>j.status==="done"&&["video","segment","insert_segment","lipsync","rough","quick","music","speech"].includes(j.kind))){
+      if(jobs.some(j=>j.status==="done"&&["video","segment","insert_segment","lipsync","rough","quick","music","speech","scene_check","scene_view"].includes(j.kind))){
         if(hasEdits()||saving)return;
         const p=await api("/api/projects/"+pid);
         if(!current()||hasEdits()||saving)return;
@@ -784,6 +807,7 @@ function chatResult(){
     actions=button("watch-segment","播放整段","light","play",`data-file="${esc(file)}"`)+saveVideo(file);
   }
   if(j.kind==="autocut"&&j.status==="done")actions=button("cut-review","预览剪辑方案","accent","film",`data-id="${j.id}"`);
+  if(j.kind==="scene_check"&&j.status==="done")actions=cameraActions(j);
   if(j.status==="done"&&jobResult(j).audioFile)actions=button("listen-audio","试听音频","light","play",`data-id="${j.id}"`);
   el.innerHTML=`<span>${esc(j.videoDeleted?"视频已删除":j.message)}</span>${actions}`;
 }
@@ -967,7 +991,7 @@ function mountShotFrames(launch,shot,refs,saved={}){
     side,label,source:versionAt(pos),neighbor:S.p.shots[pos]
   }));
   panel.innerHTML=`<legend>衔接参考（可选）</legend><div class="shot-frame-choices">${frames.map(({side,label,source,neighbor})=>{
-    const restored=source&&saved[side]?.shot===source.shot&&saved[side]?.take===source.take;
+    const restored=source&&saved?.[side]?.shot===source.shot&&saved?.[side]?.take===source.take;
     const detail=source?`镜头 ${pad(source.number)} · ${esc(source.title)} · V${source.version}`:
       neighbor?`请先到「${esc(neighbor.title)}」的版本页选用视频`:(side==="previous"?"当前是第一镜":"当前是最后一镜");
     return `<div><label class="check"><input type="checkbox" data-side="${side}" ${source?"":"disabled"} ${restored?"checked":""}>${label}</label>
@@ -1008,7 +1032,11 @@ function mountShotFrames(launch,shot,refs,saved={}){
   update();
   return update;
 }
-function frameDialog(sid,group){
+function cameraCheckOption(shots,checked=false){
+  if(!shots.some(s=>S.p.stageState?.[s.id]))return "";
+  return `<label class="choice"><input type="checkbox" name="checkCamera" ${checked?"checked":""}>生成前检查机位<small>用 AI 核对场景图能否覆盖本次运镜。已有有效检查结果时直接复用。</small></label>`;
+}
+function frameDialog(sid,group,checkCamera){
   const shots=segmentShots(group), index=S.p.shots.findIndex(s=>s.id===shots[0].id),end=index+shots.length;
   const previous=versionAt(index-1),next=versionAt(end);
   if(!previous)throw Error("请先在上一片段的末镜选用一个视频版本。");
@@ -1030,7 +1058,7 @@ function frameDialog(sid,group){
     (next?"万相使用这两张图固定本镜首尾画面。":"万相使用前镜尾帧固定本镜起始画面。");
   modal(next?"接前后片段首尾帧":"接上一片段尾帧",`<div class="match-frames">${figures}</div>${segmentContents(shots)}${videoReferenceGallery(refs)}${layout}
     <p class="hint" data-frame-status role="status">正在读取生成用图…</p>${pendingNext}<p class="modal-copy">${mode} 本片段全部分镜合计提交一次。</p>
-    <p class="hint">${esc(shotSpecs(shot()))} · 生成使用百炼套餐额度</p>`,
+    <p class="hint">${esc(shotSpecs(shot()))} · 生成使用百炼套餐额度</p>${cameraCheckOption(shots,checkCamera)}`,
     button("close","返回")+button("launch","生成衔接片段","accent","spark",`disabled data-kind="segment" data-project="${esc(S.p.id)}" data-id="${esc(sid)}" data-revision="${revision}"`));
   const launch=$('#dialog [data-do="launch"]'),statusEl=$('#dialog [data-frame-status]');
   launch.matchFrames=choice;
@@ -1089,7 +1117,7 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
     const p=await api(root());
     if(S.p?.id!==pid||S.page!==page||(single&&S.sid!==sid))return;
     if(p.revision>S.p.revision)refreshBoard(p);
-    else if(p.revision===S.p.revision)S.p.shotAssets=p.shotAssets;
+    else if(p.revision===S.p.revision){S.p.shotAssets=p.shotAssets;S.p.stageState=p.stageState;}
     if(single&&S.sid!==sid)throw Error("该镜头已移除，请重新选择。");
   }
   const group=kind==="segment"?segmentFor(sid):null;
@@ -1097,7 +1125,7 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
   const history=single?earlierShots(shots[0]):[],title=oneShot?"生成当前分镜":group?"生成片段 "+group.number:kinds[kind],clip=group?group.duration:single?shot().duration:total();
   if(kind==="optimize")return optimizationDialog(shot(),options.optimization);
   if(group&&clip<2)throw Error("当前片段只有 1 秒，万相至少需要 2 秒。请延长分镜或调整分镜顺序。");
-  if(group&&options.matchFrames)return frameDialog(sid,group);
+  if(group&&options.matchFrames)return frameDialog(sid,group,options.checkCamera);
   if(kind==="rough"&&(!clip||clip>30))throw Error("整片试拍支持 2–30 秒，较长剧本请在分镜工作台按片段生成。");
   let text="DeepSeek 将读取当前项目的创作资料，返回可编辑的草案。", submit="开始对话", choices="";
   if(boardBrief){
@@ -1117,14 +1145,15 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
     if(oneShot){
       text=`镜头 ${pad(S.p.shots.indexOf(shots[0])+1)} · ${esc(shots[0].title)} · ${clip} 秒 · ${esc(S.p.quality)}。新版本将加入本镜。 `+
         (clip===1?"万相按 2 秒生成并使用套餐额度，本机将完整动作加速回填为 1 秒。":"生成使用百炼套餐额度。");
-      choices=field("本次微调要求（可选）",`<textarea id="shot-notes" maxlength="2000" rows="2" placeholder="例如，镜头降低一点，轮组触地时少扬些尘土">${esc(options.shotNotes||"")}</textarea>`)+
+      choices=field("本次微调要求（可选）",`<textarea id="shot-notes" maxlength="2000" rows="2" placeholder="例如，镜头降低一点，轮组触地时少扬些尘土">${esc(options.shotNotes??shots[0].sceneCheck?.notes??"")}</textarea>`)+
         '<fieldset id="shot-frame-options"></fieldset>'+videoReferenceGallery(promptRefs(shots[0]));
     }
     choices+=`<section class="wan-cast" id="wan-cast"></section><div id="wan-lines" hidden>${shots.map(s=>{
       const line=options.edits?.[s.id]??s.line;
       return field(shots.length===1?"角色台词":esc(s.title)+" · 角色台词",`<textarea data-cast-line="${esc(s.id)}" rows="3" maxlength="12000">${esc(line)}</textarea>`);
     }).join("")}<p class="hint">多人对话请每行写「角色名：台词」。开始生成时会将修改保存到对应镜头。</p></div>`;
-    submit=oneShot?"生成当前分镜":"生成视频";
+    submit=title;
+    choices+=cameraCheckOption(shots,options.checkCamera);
   }
   modal(title,`<p class="modal-copy">${text}</p>${choices}`,
     button("close","返回","light")+button("launch",submit,"accent","spark",`data-kind="${kind}" data-project="${esc(pid)}" data-id="${single?esc(sid):""}" data-revision="${boardBrief?.revision??S.p.revision}"`));
@@ -1364,12 +1393,27 @@ async function perform(a,el){
   if(a!=="select"&&S.playing)pause();
   if(a.startsWith("asset-"))return library.handle(a,el);
   if(a.startsWith("video-"))return videos.handle(a,el);
-  if(S.page==="jobs"&&["conversation","review","resume","retry-part","cut-review"].includes(a)){
+  if(S.page==="jobs"&&["conversation","review","resume","retry-part","cut-review","stage-report","stage-continue"].includes(a)){
     const j=historyJob(el.dataset.id);
     if(!j||j.archived)return;
     if(j.project!==S.p?.id&&!(await openProject(j.project)))return;
     if(S.p?.id!==j.project)return;
   }
+  if(a==="stage-goto")return showAdvanced(el.dataset.shot);
+  if(a==="stage-report"||a==="stage-continue"||a==="stage-revise"){
+    const j=S.jobs.find(x=>x.id===el.dataset.id)||historyJob(el.dataset.id);
+    if(!j||S.p?.id!==j.project)return;
+    const result=jobResult(j),intent=result.intent||{},pid=j.project;
+    const p=await api(root());if(S.p?.id!==pid)return;
+    if(p.revision>=S.p.revision)refreshBoard(p);
+    if(a==="stage-revise"){await showAdvanced(j.shot);return staging.revise(result)}
+    if(a==="stage-report")return showAdvanced(result.missing?.[0]||j.shot);
+    await showAdvanced(intent.shot||j.shot);
+    const cast=[...(intent.cast||[]),...(intent.mutedActors||[]).map(assetId=>({assetId,voice:""}))];
+    return startCloud(intent.kind,intent.shot,null,{shotNotes:intent.notes,matchFrames:intent.matchFrames,cast,
+      checkCamera:el.dataset.checkCamera==="true"});
+  }
+  if(a.startsWith("stage-"))return staging.handle(a,el);
   switch(a){
     case "history-scope":historyScope=el.dataset.scope;header();jobsPage();return refreshHistory();
     case "history-retry":return refreshTasks();
@@ -1483,6 +1527,8 @@ async function perform(a,el){
       const {kind,project,id,revision}=el.dataset;
       if(S.p?.id!==project||(id&&id!==S.sid))throw Error("当前分镜已切换，请重新打开生成窗口。");
       const request={kind,shot:id||null,revision:Number(revision),boardBrief:draft?.values};
+      const cameraCheck=el.closest("dialog").querySelector('[name="checkCamera"]');
+      if(cameraCheck)request.checkCamera=cameraCheck.checked;
       if(draft?.useProjectScript)request.boardBrief={...draft.values,useProjectScript:true};
       if(kind==="optimize"){
         const dialog=el.closest("dialog");
@@ -1500,18 +1546,23 @@ async function perform(a,el){
       let j;
       try{j=await api("/api/projects/"+project+"/jobs","POST",request);}
       catch(err){
+        if(err.stageShot&&S.p?.id===project&&el.closest("dialog[open]")){
+          const error=el.closest("dialog").querySelector(".modal-error");
+          error.innerHTML=esc(err.message)+" "+button("stage-goto","查看待补机位","light","image",`data-shot="${esc(err.stageShot)}"`);
+          if(cameraCheck)cameraCheck.onchange=()=>error.replaceChildren();
+          return;
+        }
         if(err.status===409&&draft)return reviewChangedBrief(draft,err);
         if(err.status===409&&S.p?.id===project&&(!id||S.sid===id)&&el.closest("dialog[open]")){
           if(kind==="optimize")await startCloud(kind,id,null,{optimization:request.optimization});
-          else if(kind==="video")await startCloud(kind,id,null,{matchFrames:el.matchFrames,shotNotes:request.shotNotes,cast:el.castOverrides,edits:request.voiceLines});
-          else if(el.matchFrames){close();await startCloud(kind,id,null,{matchFrames:true});}
-          else if(el.readCast)await startCloud(kind,id,null,{cast:el.castOverrides,edits:request.voiceLines});
+          else if(["video","segment","rough"].includes(kind))await startCloud(kind,id||null,null,{
+            matchFrames:el.matchFrames,shotNotes:request.shotNotes,cast:el.castOverrides,edits:request.voiceLines,checkCamera:request.checkCamera});
           else if(id)await startCloud(kind,id);
         }
         throw err;
       }
       if(S.p?.id!==project||(id&&S.sid!==id)||!el.closest("dialog[open]"))return;
-      close();await openChat(j.id,kind);
+      close();await openChat(j.id,j.kind||kind);
       if(Object.keys(request.voiceLines||{}).length&&S.p?.id===project){
         const fresh=await api("/api/projects/"+project);
         if(S.p?.id===project&&fresh.revision>S.p.revision&&!hasEdits()&&!saving)refreshBoard(fresh);
@@ -1530,6 +1581,7 @@ async function perform(a,el){
     case "review":{await poll();const j=S.jobs.find(j=>j.id===el.dataset.id);if(j?.status!=="ready"||!j.result){await refreshTasks();break;}const d=JSON.parse(j.result);
       if(j.kind==="optimize")return previewOptimization(j,d);
       if(j.kind==="insert_segment")return previewInsertion(j,d,{modal,button,esc});
+      if(j.kind==="scene_view")return staging.review(j,d);
       let preview=d.prompt||d.script;
       if(d.shots)preview+="\n\n"+d.shots.map((s,i)=>{
         const refs=(s.assetIds||[]).map(id=>d.assetLabels?.[id]).filter(Boolean);
@@ -1546,6 +1598,7 @@ async function perform(a,el){
       const active=projectLoad,p=await api("/api/jobs/"+el.dataset.id+"/adopt","POST",{sourceDigest:el.dataset.digest});
       if(active===projectLoad&&el.closest("dialog[open]")){
         close();S.page="board";S.jobs=[];jobSignature="";setProject(p,el.dataset.shot);
+        if(el.hasAttribute("data-scene-adopt")){S.tab="advanced";inspector();toast("已加入场景，可重新检查本段机位");}
         if(el.dataset.inserted){$(".shot-card.selected")?.scrollIntoView({block:"nearest",inline:"center"});toast("新片段已导入当前项目");}
       }
       await listProjects();await poll();break}

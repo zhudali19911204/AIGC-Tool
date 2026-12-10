@@ -12,7 +12,7 @@ from queue import SimpleQueue
 
 from .assets import board_shot_assets
 from .store import Problem
-from . import segment_insert, segments, shot_optimization
+from . import segment_insert, segments, shot_optimization, staging
 from .vision import pending_part, prompt_attachments, visual_turns
 from .wan_tool import atomic_json, prompt_name_issue
 
@@ -305,7 +305,9 @@ class Conversation:
             draft = json.loads(raw.decode("utf-8-sig"))
             if not isinstance(draft, dict):
                 return
-            if manifest["kind"] == "optimize":
+            if manifest["kind"] == "scene_check":
+                staging.results(manifest, draft)
+            elif manifest["kind"] == "optimize":
                 shot_optimization.draft(manifest, draft)
             elif manifest["kind"] == "insert_segment":
                 segment_insert.draft(manifest, draft)
@@ -325,6 +327,10 @@ class Conversation:
                     segments.assign(rows, shots, manifest["segmentDurations"])
                     segments.check_images(rows)
         except Problem as exc:
+            if manifest["kind"] == "scene_check":
+                self._add("system", "正在请创作助手补全机位检查。")
+                self._send_blocks([{"type":"text", "text":f"机位检查尚未通过：{exc} 请逐镜核对附图、清单及 contextId 后更新 result.json。"}])
+                return
             if manifest["kind"] == "optimize":
                 self._add("system", "正在请创作助手补全优化草案。")
                 self._send_blocks([{"type":"text", "text":f"工作台核对了本轮优化草案。{exc} 请按 optimization.fields 和原优化要求修正 result.json。"}])
@@ -397,7 +403,7 @@ class Conversation:
             if add_context:
                 self.sent_visual_context = True
             if add_context and text == "/studio-task":
-                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize", "insert_segment") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
+                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize", "insert_segment", "scene_check") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
                     self.draft_to_check = data
                 if stage:
                     text = f"根据前段实际视频续写第 {int(stage.parent.name[5:])} 段提示词"
@@ -409,6 +415,8 @@ class Conversation:
                         text += f" · 已附 {len(data['assets'])} 张资产图"
                 elif data.get("kind") == "autocut":
                     text = f"AI 自动剪辑 · 已附 {len(data['sources'])} 段素材的画面与时间码"
+                elif data.get("kind") == "scene_check":
+                    text = f"检查片段机位 · {len(data['checkShots'])} 个分镜 · {len(data['catalog'])} 张场景机位图"
                 elif data.get("kind") == "segment":
                     text = f"生成片段 {data['segmentNumber']} · {len(data['plannedShots'])} 个分镜 · {data['duration']} 秒"
                 elif data.get("kind") == "insert_segment":

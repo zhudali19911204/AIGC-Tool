@@ -9,6 +9,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw, ImageOps
 
 from .assets import CATEGORIES
+from . import staging
 from .store import Problem, shot_assets
 
 
@@ -63,6 +64,7 @@ def shot_references(project, shot):
         raise Problem("有一张分镜资产图已不可用，请在镜头详情重新选择。", 409)
     refs = [(shot["reference"], "本镜外观")] if shot["reference"] else []
     refs.extend((a["file"], f"{CATEGORIES[a['category']]}「{a['name']}」") for a in assets)
+    refs.extend(staging.references(project, shot))
     return refs
 
 
@@ -134,6 +136,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         fields = ("assets", "target") if "assets" in data else ("target",)
     elif data.get("kind") in ("quick", "quick-part"):
         fields = ("assets", "target")
+    elif data.get("kind") == "scene_check":
+        fields = ("script", "catalog", "checkShots")
     elif data.get("kind") == "segment":
         fields = ("segmentNumber", "duration", "plannedShots")
     elif data.get("kind") == "insert_segment":
@@ -188,7 +192,7 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["frameLayout"] = "画面表之后，依次附上清单中已有的 previous（前镜尾帧）和 next（后镜首帧）。"
         if data.get("matchFrames") and names:
             context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。按资产名称写明人物、地点及使用的道具，由工作台按最终提交顺序补充图号。"
-    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript", "shotNotes", "timelineDuration"):
+    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript", "shotNotes", "timelineDuration", "sceneDirection"):
         if key in data:
             context[key] = data[key]
     if data.get("kind") == "segment":

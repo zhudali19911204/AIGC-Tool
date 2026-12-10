@@ -14,14 +14,26 @@ MODEL = "qwen-image-3.0-pro"
 ENDPOINT = ORIGIN + "/api/v1/services/aigc/multimodal-generation/generation"
 
 
-def payload(request):
+def payload(request, folder=None):
     fields = asset_fields(request, require_prompt=True)
     prompt = f"{CATEGORIES[fields['category']]}资产图《{fields['name']}》。{fields['prompt']}"
     if fields["category"] == "prop":
         prompt += "\n清楚呈现道具的外形、材质及可辨认的细节，供后续分镜参考。"
     if request.get("style"):
         prompt += "\n视觉风格：" + request["style"]
-    return {"model": MODEL, "input": {"messages": [{"role": "user", "content": [{"text": prompt}]}]},
+    content = []
+    if request.get("kind") == "scene_view":
+        from .vision import image_block
+        refs = request.get("refs", [])
+        if folder is None or not 1 <= len(refs) <= 2:
+            raise ValueError("补充机位需要原场景图。")
+        for i, file in enumerate(refs, 1):
+            if file not in (f"ref-{i}.jpg", f"ref-{i}.png"):
+                raise ValueError("补充机位的参考图无效。")
+            block = image_block(folder / file, "机位参考图")
+            content.append({"image": "data:" + block["mimeType"] + ";base64," + block["data"]})
+    content.append({"text": prompt})
+    return {"model": MODEL, "input": {"messages": [{"role": "user", "content": content}]},
             "parameters": {"size": pick(request["size"], SIZES), "n": 1}}
 
 
@@ -38,7 +50,7 @@ def receipt(folder, key, request):
     record = folder / "image-receipt.json"
     if record.is_file():
         return json.loads(record.read_text("utf-8"))
-    body = payload(request)
+    body = payload(request, folder)
     ensure_job_exists(folder)
     claim = folder / "image-submitted"
     try:
@@ -89,5 +101,5 @@ def main():
         atomic_json(folder / "error.json", {"message": message[:500]})
         print("资产图任务未完成，详情已返回映格。")
         return 1
-    print("资产图已保存，映格将自动导入资产库。")
+    print("图片已生成，可回到映格查看结果。")
     return 0

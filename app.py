@@ -38,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, video_library, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, staging, video_library, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -80,7 +80,8 @@ def create_app(data_dir):
 
     @app.errorhandler(Problem)
     def app_error(error):
-        return jsonify(error=str(error)), error.status
+        details = {"stageShot":error.shot} if isinstance(error, staging.CoverageGap) else {}
+        return jsonify(error=str(error), **details), error.status
 
     @app.errorhandler(HTTPException)
     def http_error(error):
@@ -194,7 +195,7 @@ def create_app(data_dir):
         row = con.execute("SELECT * FROM image_assets WHERE id=?", (aid,)).fetchone()
         if not row:
             raise Problem("找不到这张资产图。", 404)
-        return dict(row)
+        return staging.with_views(con, [dict(row)])[0]
 
     def image_task_name(jid):
         manifest = history.saved_document(store.root / "runs" / jid / "input.json")
@@ -212,7 +213,7 @@ def create_app(data_dir):
         for job in pending:
             agent.sync(dict(job))
         with store.db() as con:
-            return jsonify([dict(r) for r in con.execute("SELECT * FROM image_assets ORDER BY created DESC,rowid DESC")])
+            return jsonify(staging.with_views(con, [dict(r) for r in con.execute("SELECT * FROM image_assets ORDER BY created DESC,rowid DESC")]))
 
     @app.post("/api/assets")
     def import_asset():
@@ -239,6 +240,8 @@ def create_app(data_dir):
         with store.db(write=True) as con:
             asset = library_record(con, aid)
             fields = asset_fields({**asset, **data})
+            if asset.get("views") and fields["category"] != "scene":
+                raise Problem("含有机位图的资产需要保留场景类别。", 409)
             if "archived" in data and not isinstance(data["archived"], bool):
                 raise Problem("归档状态无效。")
             voice = character_voice(con, fields["category"], data.get("voice", asset["voice"]))
@@ -272,6 +275,9 @@ def create_app(data_dir):
                 store.asset(asset["file"]).unlink(missing_ok=True)
             except OSError as exc:
                 raise Problem("图片文件正被占用或无法删除，请稍后再试。", 409) from exc
+        if asset.get("views"):
+            with store.db(write=True) as con:
+                store.remove_unused_scene_views(con)
         return jsonify(ok=True)
 
     @app.get("/api/projects")
@@ -350,6 +356,32 @@ def create_app(data_dir):
             if "assetIds" in data:
                 assign_assets(store, s, data["assetIds"])
         return jsonify(store.update(pid, change, data.get("revision")))
+
+    @app.put("/api/projects/<pid>/shots/<sid>/blocking")
+    def save_blocking(pid, sid):
+        data = body()
+        return jsonify(store.update(pid, lambda p: staging.set_blocking(p, sid, data), data.get("revision")))
+
+    @app.post("/api/projects/<pid>/shots/<sid>/scene-views")
+    def upload_scene_view(pid, sid):
+        if "file" not in request.files:
+            raise Problem("请选择机位图片。")
+        try:
+            revision = int(request.form["revision"])
+        except (KeyError, ValueError):
+            raise Problem("请按当前镜头重新打开机位窗口。", 409) from None
+        vid = uid()
+        file = "media/" + vid + ".jpg"
+        dest = store.asset(file)
+        try:
+            save_reference(request.files["file"].stream, dest)
+            with store.db(write=True) as con:
+                p = store.get(con, pid, revision)
+                staging.register_view(con, p, sid, request.form, vid, file)
+                return jsonify(store.put(con, p)), 201
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
 
     @app.delete("/api/projects/<pid>/shots")
     @app.delete("/api/projects/<pid>/shots/<sid>")
@@ -438,8 +470,20 @@ def create_app(data_dir):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
-                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"))
-        return jsonify(id=jid), 201
+                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"), d.get("sceneView"),
+                           check_camera=d.get("checkCamera", False))
+        job = store.job(jid)
+        return jsonify(id=jid, kind=job["kind"], shot=job["shot"]), 201
+
+    @app.get("/api/jobs/<jid>/scene-preview")
+    def scene_preview(jid):
+        job = store.job(jid)
+        if job["kind"] != "scene_view" or job["status"] not in ("ready", "done"):
+            raise Problem("机位图尚未就绪。", 404)
+        path = (store.root / "runs" / jid / "asset.png") if job["status"] == "ready" else store.asset("media/" + jid + ".png")
+        if not path.is_file():
+            raise Problem("找不到这张机位图。", 404)
+        return send_file(path, mimetype="image/png")
 
     @app.get("/api/projects/<pid>/jobs")
     def jobs(pid):

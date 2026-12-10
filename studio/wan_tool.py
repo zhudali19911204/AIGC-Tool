@@ -219,6 +219,14 @@ def matched_images(folder, request):
 
 def payload(folder, request, links=None):
     src = {"prompt": request["prompt"]}
+    if request.get("sceneDirection"):
+        camera = request.get("shot", {}).get("camera")
+        if camera and camera not in src["prompt"]:
+            src["prompt"] += "\n本镜运镜：" + camera
+        # Existing runs with sceneDirection were prepared after a successful camera check.
+        if request.get("checkCamera", True):
+            src["prompt"] += "\n摄影机的全程运动限于以下机位图已覆盖的空间，在已确认的视野内完成衔接动作。"
+        src["prompt"] += "\n参照场景图与人物站位，切换视角时保持人物与地标的空间关系。\n" + request["sceneDirection"]
     if request.get("kind") == "video":
         if request.get("shotNotes"):
             src["prompt"] += "\n本次分镜微调要求：" + request["shotNotes"]
@@ -233,6 +241,7 @@ def payload(folder, request, links=None):
         selection = request["referenceSelection"]
         files = [selection["reference"]] if selection["reference"] else []
         files.extend(asset["file"] for asset in selection["assets"])
+        files.extend(selection.get("viewRefs", []))
         expected = [f"ref-{n}{Path(file).suffix}" for n, file in enumerate(dict.fromkeys(files), 1)]
         if request.get("refs") != expected or len(request.get("referenceLabels", [])) != len(expected):
             raise ValueError("任务图片清单与本镜选定的参考图不一致，请从当前分镜重新生成。")

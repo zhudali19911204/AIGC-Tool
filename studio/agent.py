@@ -19,7 +19,7 @@ from threading import RLock, Thread
 from .chat import Conversation, transcript
 from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, DEFAULT_SIZES, SIZES, CharacterPromptProblem,
                      add_asset, asset_fields, board_shot_assets, character_voice, describe_assets, prompt_characters)
-from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segment_insert, segments, shot_optimization, voice_profiles, wan_cast
+from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segment_insert, segments, shot_optimization, staging, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, edit_shot, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
 from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
@@ -259,7 +259,7 @@ class Agent:
         single_video = kind == "video"
         if kind in ("prompt", "optimize", "video") and shot:
             meta["kind"] = kind
-            if shot.get("packReferences"):
+            if shot.get("packReferences") or staging.references(project, shot):
                 meta["packReferences"] = True
             meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
             neighbors = continuity.adjacent_versions(project, sid)
@@ -313,7 +313,7 @@ class Agent:
             raise Problem("万相单次支持 2–30 秒，请在分镜工作台按片段生成。")
         parts = [project["style"]] if project["style"] else []
         reference_names = {}
-        pack_references = any(s.get("packReferences") for s in shots)
+        pack_references = any(s.get("packReferences") or staging.references(project, s) for s in shots)
         start = 0
         for s in shots:
             core = s["prompt"] or "。".join(filter(None, (s["visual"], s["camera"])))
@@ -393,20 +393,20 @@ class Agent:
         spec = self.providers()
         provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
                     "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-        if kind in ("prompt", "optimize", "insert_segment", "quick", "autocut") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
+        if kind in ("prompt", "optimize", "insert_segment", "quick", "autocut", "scene_check") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
             provider["generationConfig"] = {"modalities": {"image": True}}
         atomic_json(commands.parent / "settings.json", {
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
             "modelProviders": {"openai": [provider]}})
         self.write_inputs(folder, meta, refs)
-        if kind in ("video", "segment", "rough", "image", "quick", "speech"):
+        if kind in ("video", "segment", "rough", "image", "scene_view", "quick", "speech"):
             is_wan = kind in ("video", "segment", "rough")
             exe = Path(sys.executable)
             if exe.name.lower() == "pythonw.exe":
                 exe = exe.with_name("python.exe")
             if is_wan:
                 shutil.copyfile(self.store.resources / "studio/wan_tool.py", folder / "wan_tool.py")
-            flag = "--wan-worker" if is_wan else "--" + kind + "-worker"
+            flag = "--wan-worker" if is_wan else "--" + ("image" if kind == "scene_view" else kind) + "-worker"
             if getattr(sys, "frozen", False):
                 args = [str(exe), flag]
             elif is_wan:
@@ -432,7 +432,9 @@ class Agent:
         return "cmd.exe /d /c " + name + ".cmd"
 
     def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None,
-               match_frames=None, optimization=None, insertion=None, shot_notes=None):
+               match_frames=None, optimization=None, insertion=None, shot_notes=None, scene_view=None, *, check_camera=False):
+        if not isinstance(check_camera, bool):
+            raise Problem("机位检查选项应为开启或关闭。")
         if kind == "lipsync":
             raise Problem("该类旧任务已停用。请在镜头详情生成台词配音。", 410)
         with self.store.db() as con:
@@ -478,7 +480,15 @@ class Agent:
                     if not p.get("script"):
                         raise Problem("当前项目没有可拆分的剧本。")
                     draft["sourceScript"] = p["script"]
-        if kind == "insert_segment":
+        if changes:
+            staging.populate(p)
+        if kind == "scene_check":
+            meta, refs, command = staging.plan(p, sid, staging.prior_intent(p, sid))
+            meta.update({k:p[k] for k in BRIEF_FIELDS})
+        elif kind == "scene_view":
+            meta, refs = staging.image_plan(p, sid, scene_view)
+            command = "用户要求以原场景图补绘机位。执行 COMMAND，完成后请用户在工作台预览、确认机位图。"
+        elif kind == "insert_segment":
             meta, refs, command = segment_insert.prepare(self.store, p, insertion, insert_assets)
         elif kind == "autocut":
             if sid or not export.ffmpeg():
@@ -504,6 +514,27 @@ class Agent:
                                          for i, s in enumerate(shots, 1) if s["line"])
             meta["baseDubbing"] = (shots[0].get("dubbing") or {}).get("file") if kind == "video" else None
             command += "\n角色与音色已经在工作台选定。保留 input.json 中的角色和台词，直接执行上述视频命令。"
+        scene_snapshot = None
+        if kind in ("video", "segment", "rough"):
+            targets = staging.targets(p, kind, sid)
+            notes = meta.get("shotNotes", "")
+            check = staging.first_unchecked(p, targets, notes, sid) if check_camera else None
+            if check:
+                casting = [{k:r[k] for k in ("assetId","speaker","voice")} for r in roles]
+                voiced = {r["assetId"] for r in roles}
+                muted = sorted({a["id"] for s in targets for a in shot_assets(p,s)
+                                if a["category"] == "character" and a.get("voice") and a["id"] not in voiced})
+                intent = dict(kind=kind, shot=sid, notes=notes, matchFrames=match_frames, cast=casting, mutedActors=muted)
+                kind, sid, roles = "scene_check", check, []
+                meta, refs, command = staging.plan(p, sid, intent)
+                meta.update({k:p[k] for k in BRIEF_FIELDS})
+            else:
+                meta["checkCamera"] = check_camera
+                if check_camera:
+                    scene_snapshot = staging.snapshot(p, targets)
+                direction = staging.directions(p, targets)
+                if direction:
+                    meta["sceneDirection"] = direction
         if kind == "board":
             new_name = None
             if draft["name"] != p["name"]:
@@ -546,7 +577,11 @@ class Agent:
             jid = self.store.add_job(pid, sid, kind, message, expected=p["revision"], prepared=prepared,
                                      brief_assets=asset_ids,
                                      voice_cast=roles, line_changes=changes,
-                                     segment_shots=[s["id"] for s in meta["plannedShots"]] if kind == "segment" else None)
+                                     segment_shots=[s["id"] for s in meta["plannedShots"]] if kind == "segment" else None,
+                                     scene_check=meta if kind == "scene_check" else None,
+                                     scene_snapshot=scene_snapshot)
+            if prepared.exists():
+                return jid  # An identical camera check is already running.
         try:
             if kind == "music":
                 self.launch_music(jid, new=True)
@@ -554,7 +589,7 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles or kind in ("autocut", "video", "segment", "insert_segment"):
+            if roles or kind in ("autocut", "video", "segment", "insert_segment", "scene_check", "scene_view"):
                 return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
@@ -679,7 +714,7 @@ class Agent:
             task_settings = read_json(settings)
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
-            visual_job = job["kind"] in ("prompt", "optimize", "insert_segment", "quick", "autocut") or bool(job["brief_assets"]) or (
+            visual_job = job["kind"] in ("prompt", "optimize", "insert_segment", "quick", "autocut", "scene_check") or bool(job["brief_assets"]) or (
                 job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")) or (
                 job["kind"] in ("video", "segment") and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
@@ -811,7 +846,7 @@ class Agent:
         if job["kind"] == "export" or (job["status"] not in ("running", "paused", "error", "ready")
                                        and not (cut and job["status"] == "done")):
             return
-        if job["status"] == "error" and not (cut or video_job or job["kind"] in ("image", "quick", "music", "speech")):
+        if job["status"] == "error" and not (cut or video_job or job["kind"] in ("image", "quick", "music", "speech", "scene_check", "scene_view")):
             return
         jid = job["id"]
         folder = self.store.root / "runs" / jid
@@ -885,12 +920,32 @@ class Agent:
                     raise Problem("会话返回的分镜文件过大。")
                 raw = result.read_bytes()
                 digest = hashlib.sha256(raw).hexdigest()
-                if job["status"] == "ready" and json.loads(job["result"]).get("sourceDigest") == digest:
-                    return
+                if job["status"] == "ready":
+                    saved = json.loads(job["result"])
+                    if job["kind"] == "scene_view":
+                        stat = (folder / "asset.png").stat()
+                        if saved.get("previewVersion") == [digest, stat.st_mtime_ns, stat.st_size]:
+                            return
+                    elif saved.get("sourceDigest") == digest:
+                        return
                 out = json.loads(raw.decode("utf-8-sig"))
                 if not isinstance(out, dict):
                     raise Problem("会话结果应为 JSON 对象。")
-                if job["kind"] in ("music", "speech"):
+                if job["kind"] == "scene_check":
+                    staging.apply_check(self.store, job, read_json(folder / "input.json"), out)
+                elif job["kind"] == "scene_view":
+                    spec = read_json(folder / "input.json")
+                    path = folder / "asset.png"
+                    if out.get("model") != image_tool.MODEL:
+                        raise Problem("等待千问机位图生成结果。")
+                    image_tool.validate_png(path)
+                    stat = path.stat()
+                    preview = dict(name=spec["name"], scene=spec["scene"], sceneName=spec["sceneName"],
+                                   source=spec.get("source","base"), notes=spec.get("notes",""),
+                                   sourceDigest=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                   previewVersion=[digest,stat.st_mtime_ns,stat.st_size])
+                    self.store.set_job(jid, "ready", "机位图已生成，请与原图对照后确认", json.dumps(preview, ensure_ascii=False), expected=job["status"])
+                elif job["kind"] in ("music", "speech"):
                     audio_tool.import_result(self.store, job, folder)
                 elif job["kind"] == "quick":
                     if out.get("completed") is not True:
@@ -1023,7 +1078,7 @@ class Agent:
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 # The agent may still be writing or correcting its file.
                 segment_board = job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")
-                if job["status"] != "ready" or segment_board or job["kind"] in ("optimize","insert_segment") or isinstance(exc, CharacterPromptProblem):
+                if job["status"] != "ready" or segment_board or job["kind"] in ("optimize","insert_segment","scene_view") or isinstance(exc, CharacterPromptProblem):
                     message = f"等待会话补全结果：{str(exc)[:160]}"
                     if job["status"] != "paused" or job["message"] != message:
                         saved_draft = job["result"] if job["kind"] in ("board", "prompt", "optimize") else None
@@ -1034,16 +1089,36 @@ class Agent:
             self.sync(self.store.job(jid))
         with self.store.db(write=True) as con:
             job = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-            if job and job["kind"] == "insert_segment" and job["status"] == "done":
+            if job and job["kind"] in ("insert_segment", "scene_view") and job["status"] == "done":
                 if source_digest == json.loads(job["result"])["sourceDigest"]:
                     return self.store.get(con, job["project"])
-                raise Problem("这条追加草案已经导入。", 409)
+                raise Problem("这条草案已经导入。", 409)
             if not job or job["status"] != "ready":
                 raise Problem("当前没有待采用的草案。", 409)
             p = self.store.get(con, job["project"])
             out = json.loads(job["result"])
             imported = None
-            if job["kind"] == "insert_segment":
+            if job["kind"] == "scene_view":
+                folder = self.store.root / "runs" / jid
+                spec = read_json(folder / "input.json")
+                file = "media/" + jid + ".png"
+                if source_digest != out["sourceDigest"]:
+                    raise Problem("机位图已更新，请重新预览后确认。", 409)
+                dest = self.store.asset(file)
+                tmp = dest.with_suffix(".tmp")
+                try:
+                    shutil.copyfile(folder / "asset.png", tmp)
+                    if hashlib.sha256(tmp.read_bytes()).hexdigest() != source_digest:
+                        raise Problem("机位图已更新，请重新预览后确认。", 409)
+                    staging.register_view(con, p, job["shot"], spec, jid, file)
+                    tmp.replace(dest)
+                    self.store.put(con, p)
+                    con.execute("UPDATE jobs SET status='done',message='机位图已加入场景，可重新检查本段',result=? WHERE id=?",
+                                (json.dumps(out, ensure_ascii=False), jid))
+                finally:
+                    tmp.unlink(missing_ok=True)
+                return p
+            elif job["kind"] == "insert_segment":
                 if source_digest != out["sourceDigest"]:
                     raise Problem("追加草案已更新，请重新预览后导入。", 409)
                 spec = read_json(self.store.root / "runs" / jid / "input.json")

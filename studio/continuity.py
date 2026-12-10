@@ -86,9 +86,17 @@ def signature(rows):
 
 
 def reference_selection(project, shot):
-    return {"reference": shot.get("reference"),
-            "assets": [{key: asset[key] for key in ("id", "name", "category", "file")}
-                       for asset in shot_assets(project, shot)]}
+    from . import staging
+    result = {"reference": shot.get("reference"),
+              "assets": [{key: asset[key] for key in ("id", "name", "category", "file")}
+                         for asset in shot_assets(project, shot)]}
+    state = project.get("stageState", {}).get(shot["id"], {})
+    if state.get("rows") or state.get("marks"):
+        result["scenePlan"] = staging.digest([state["rows"], state["marks"], state.get("notes", "")])
+    extra = staging.references(project, shot)
+    if extra:
+        result["viewRefs"] = [file for file, _ in extra]
+    return result
 
 
 def shot_signature(history, project, shot, next_head):
