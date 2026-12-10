@@ -519,11 +519,20 @@ def create_app(data_dir):
         except (OSError, ValueError, KeyError, TypeError):
             messages, notice = [], "这条任务的对话文件暂时无法读取。"
         record = dict(messages=messages, notice=notice, script=draft.get("script") or draft.get("prompt"))
-        if job["kind"] == "optimize":
-            changes = draft.get("changes") or history.saved_result(folder).get("changes")
-            if isinstance(changes, dict):
-                record["script"] = "\n\n".join(f"{label}\n{changes[k]}" for k, label in shot_optimization.LABELS.items()
-                                              if isinstance(changes.get(k), str))
+        if job["kind"] in shot_optimization.KINDS:
+            if job["kind"] == "optimize_segment":
+                shots = draft.get("shots") or history.saved_result(folder).get("shots")
+                titles = {s["id"]:s["title"] for s in history.saved_document(folder/"input.json").get("plannedShots", [])}
+                parts = [(titles.get(s["id"], ""), s.get("changes")) for s in shots
+                         if isinstance(s, dict) and isinstance(s.get("id"), str)] if isinstance(shots, list) else []
+            else:
+                parts = [("", draft.get("changes") or history.saved_result(folder).get("changes"))]
+            sections = []
+            for title, changes in parts:
+                if isinstance(changes, dict):
+                    fields = [f"{label}\n{changes[k]}" for k, label in shot_optimization.LABELS.items() if isinstance(changes.get(k), str)]
+                    sections.append("\n\n".join(filter(None, [title, *fields])))
+            record["script"] = "\n\n".join(sections)
         if job["kind"] == "image":
             record["assetName"] = image_task_name(jid)
         return jsonify(record)

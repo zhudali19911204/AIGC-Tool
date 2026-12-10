@@ -183,6 +183,54 @@ def main():
             wait(f"document.querySelector('#inspector [data-field=prompt]')?.value==={json.dumps(old_text)}")
             assert js("document.querySelector('.shot-card.selected').dataset.id")==middle["id"]
 
+            click(f'.shot-card[data-id="{inside["id"]}"]')
+            click('[data-do=optimize-shot]')
+            wait("document.querySelector('dialog[open] [name=opt-target]')?.value==='optimize'")
+            def choose(name, value):
+                js(f"""(() => {{
+                    const input=document.querySelector('dialog [name={name}]');
+                    input.value={json.dumps(value)}; input.dispatchEvent(new Event('change',{{bubbles:true}}));
+                }})()""")
+            js("document.querySelector('dialog [name=opt-notes]').value='接住上一镜的推门动作'")
+            choose("opt-target", "optimize_segment")
+            assert js("document.querySelector('dialog [name=opt-scope]').value")=="both"
+            assert js("document.querySelectorAll('#opt-segment-sources li').length")==2
+            assert js("document.querySelector('#opt-segment-sources li').textContent.includes('V2')")
+            assert js("document.querySelectorAll('#opt-segment-sources .prompt-refs img').length")==3
+            choose("opt-target", "optimize")
+            assert js("document.querySelector('dialog [name=opt-notes]').value")=="接住上一镜的推门动作"
+            choose("opt-target", "optimize_segment")
+            # Reopen the confirmation after an intervening save in another window.
+            store.update(pid, lambda p:p.update(brief="保持推门动作连贯"))
+            click('dialog [data-do=launch]')
+            wait("!!document.querySelector('dialog[open] .modal-error')?.textContent")
+            assert js("document.querySelector('dialog [name=opt-target]').value")=="optimize_segment"
+            assert js("document.querySelector('dialog [name=opt-notes]').value")=="接住上一镜的推门动作"
+            click('dialog [data-do=launch]')
+            wait("!document.querySelector('#chat-view').hidden")
+            jobs=[j for j in store.jobs(pid) if j["kind"]=="optimize_segment"]
+            assert len(jobs)==1 and jobs[0]["shot"]==inside["id"]
+            job=jobs[0];folder=store.root/"runs"/job["id"]
+            spec=json.loads((folder/"input.json").read_text("utf8"))
+            assert [r["version"] for r in spec["versionReferences"]]==[2]
+            assert (folder/"history-1.jpg").is_file() and (folder/"previous-frame.jpg").is_file()
+            rows=[dict(id=middle["id"],changes=changes),
+                  dict(id=inside["id"],changes=dict(visual="门沿着上一镜的方向打开。",camera="贴近门框向前推。",prompt="承接推门动作。"))]
+            wan_tool.atomic_json(folder/"result.json",dict(contextId=spec["contextId"],shots=rows))
+            click(f'#chat-result [data-do=review][data-id="{job["id"]}"]')
+            wait("document.querySelectorAll('dialog[open] .optimization-shot').length===2")
+            click('.optimization-shot:nth-of-type(2) summary')
+            assert js("document.querySelectorAll('dialog details[open] .optimization-pair').length")==6
+            assert js("document.querySelector('dialog [data-do=adopt]').textContent").strip()=="采用整段草案"
+            assert store.read(pid)["shots"][1]["prompt"]==old_text
+            click('dialog [data-do=close]')
+            click('#nav [data-page=jobs]')
+            click(f'[data-job="{job["id"]}"] [data-do=review]')
+            click('dialog [data-do=adopt]')
+            wait("document.querySelector('#inspector [data-field=prompt]')?.value==='承接推门动作。'")
+            assert js("document.querySelector('.shot-card.selected').dataset.id")==inside["id"]
+            assert store.read(pid)["shots"][1]["prompt"]==changes["prompt"]
+
         def check_single_shot():
             def prepare(p):
                 position = next(i for i,s in enumerate(p["shots"]) if s["id"]==middle["id"])

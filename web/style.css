@@ -241,6 +241,8 @@ dialog:has(#cut-editor){width:min(720px,94vw)}.cut-toolbar,.cut-add,.cut-control
 .optimization-take{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;border:1px solid var(--line);border-radius:6px;cursor:pointer}
 .optimization-take input{margin:0;accent-color:var(--accent)}
 #dialog:has(.optimization-preview){width:min(840px,calc(100vw - 32px))}
+.optimization-shot{padding:10px 0;border-top:1px solid var(--line)}
+.optimization-shot summary{cursor:pointer;font-size:13px;font-weight:600;line-height:1.6}
 .optimization-change h3{margin:16px 0 6px;font-size:13px}.optimization-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .optimization-pair>div{min-width:0;background:#17191b;border:1px solid var(--line);border-radius:6px;padding:9px 11px}
 .optimization-pair small{color:var(--muted)}.optimization-pair>div:last-child small{color:var(--accent)}

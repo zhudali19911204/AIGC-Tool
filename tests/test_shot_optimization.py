@@ -32,8 +32,8 @@ class ShotOptimizationTests(unittest.TestCase):
         self.store.update(self.pid, lambda p:p.update(shots=[self.s], script="清晨，门口的一声问候。"))
         self.changes = {"visual":"手握门把，转动后向前推开。", "camera":"中近景，缓推。", "prompt":"暖色木门，保持原构图，跟随推门动作。"}
 
-    def start(self, revision=None, **options):
-        req = dict(kind="optimize", shot=self.s["id"], revision=revision or self.store.read(self.pid)["revision"], optimization=options)
+    def start(self, revision=None, kind="optimize", sid=None, **options):
+        req = dict(kind=kind, shot=sid or self.s["id"], revision=revision or self.store.read(self.pid)["revision"], optimization=options)
         with patch.object(self.agent, "require_ready"), patch.object(self.agent, "launch"):
             return self.client.post(self.api + "/jobs", json=req, headers=self.headers)
 
@@ -46,12 +46,134 @@ class ShotOptimizationTests(unittest.TestCase):
         return jid, folder, json.loads((folder/"input.json").read_text("utf8"))
 
     def finish(self, jid, folder, meta, changes):
-        atomic_json(folder/"result.json", dict(contextId=meta["contextId"], changes=changes))
+        key = "shots" if meta["kind"] == "optimize_segment" else "changes"
+        atomic_json(folder/"result.json", {"contextId":meta["contextId"], key:changes})
         rows = self.client.get(self.api + "/jobs").json
         return next(j for j in rows if j["id"] == jid)
 
     def adopt(self, jid, draft):
         return self.client.post(f"/api/jobs/{jid}/adopt", json={"sourceDigest":draft["sourceDigest"]}, headers=self.headers)
+
+    def segment(self):
+        outer, second, following = [new_shot(dict(title=name, duration=2, visual=name)) for name in ("片前", "门口问候", "片后")]
+        outer["segment"], self.s["segment"], second["segment"], following["segment"] = 1, 2, 2, 3
+        self.store.update(self.pid, lambda p:p.update(shots=[outer, self.s, second, following]))
+        return second
+
+    def test_segment_joint_context_and_atomic_adoption(self):
+        second = self.segment()
+        names = ["小满", "木门", "小陆"]
+        assets = []
+        with self.store.db(write=True) as db:
+            for name, category, color in zip(names, ["character","scene","character"], ["blue","white","red"]):
+                aid = uid()
+                file = f"media/{aid}.png"
+                Image.new("RGB",(48,48),color).save(self.store.asset(file))
+                add_asset(db,aid,dict(name=name,category=category,prompt=name),file,"本地")
+                assets.append(aid)
+        def bind(p):
+            p["shots"][1]["assetIds"] = assets[:2]
+            p["shots"][2]["assetIds"] = assets[1:]
+        self.store.update(self.pid, bind)
+        original = self.store.read(self.pid)
+        jid, folder, meta = self.task(kind="optimize_segment", sid=second["id"], scope="prompt", notes="动作接得上")
+        blocks = prompt_attachments(folder,True)
+        ctx = json.loads(blocks[0]["resource"]["text"])
+        self.assertEqual(len(blocks),4)
+        self.assertEqual((ctx["segmentNumber"],ctx["duration"],ctx["optimization"]["notes"]),(2,5,"动作接得上"))
+        self.assertEqual(ctx["script"], original["script"])
+        self.assertEqual([s["title"] for s in ctx["previousShots"]],["片前"])
+        self.assertEqual(ctx["nextShot"]["title"],"片后")
+        self.assertEqual([s["start"] for s in ctx["plannedShots"]],[0,3])
+        self.assertEqual([[r["image"] for r in s["referenceImages"]] for s in ctx["plannedShots"]],[[1,2],[2,3]])
+        self.assertEqual(ctx["plannedShots"][1]["referenceImages"][0]["local"],1)
+        example = json.loads(ctx["taskInstructions"].splitlines()[-1])
+        self.assertEqual([s["id"] for s in example["shots"]],[self.s["id"], second["id"]])
+        changes = [{"id":self.s["id"],"changes":{"prompt":"小满推开木门，停在门边。"}},
+                   {"id":second["id"],"changes":{"prompt":"小陆朝门边挥手，接住对方的视线。"}}]
+        wrong_cast = [changes[0], dict(changes[1], changes=changes[0]["changes"])]
+        invalid = self.finish(jid,folder,meta,wrong_cast)
+        self.assertEqual(invalid["status"],"paused")
+        self.assertIn("小陆",invalid["message"])
+        ready = self.finish(jid,folder,meta,changes)
+        self.assertEqual(ready["status"],"ready",ready["message"])
+        draft = json.loads(ready["result"])
+        self.assertEqual([r["before"]["prompt"] for r in draft["shots"]],[self.s["prompt"],second["prompt"]])
+        self.assertEqual(self.store.read(self.pid)["shots"],original["shots"])
+        adopted = self.adopt(jid,draft)
+        self.assertEqual(adopted.status_code,200,adopted.json)
+        p = adopted.json
+        self.assertEqual(p["revision"],original["revision"]+1)
+        self.assertEqual((p["shots"][0],p["shots"][3]),(original["shots"][0],original["shots"][3]))
+        for shot, old, change in zip(p["shots"][1:3],original["shots"][1:3],changes):
+            self.assertEqual(shot["prompt"],change["changes"]["prompt"])
+            self.assertEqual({k:shot[k] for k in old if k!="prompt"},{k:v for k,v in old.items() if k!="prompt"})
+            self.assertFalse(self.agent.prepare(p,"video",shot["id"])[0]["requireContinuityPrompt"])
+        self.assertEqual(self.adopt(jid,draft).json["revision"],p["revision"])
+        segment_prompt = self.agent.prepare(p,"segment",second["id"])[0]["prompt"]
+        for change in changes:
+            self.assertIn(change["changes"]["prompt"],segment_prompt)
+        self.assertEqual(self.client.delete(self.api, json={"revision":p["revision"]}, headers=self.headers).status_code,200)
+        archived = self.client.get(f"/api/history/{jid}/archive").json["script"]
+        for row in draft["shots"]:
+            self.assertIn(row["title"],archived)
+            self.assertIn(row["changes"]["prompt"],archived)
+
+    def test_segment_rejects_partial_or_stale_edits_without_overwriting_other_shots(self):
+        second = self.segment()
+        jid, folder, meta = self.task(kind="optimize_segment", scope="shot")
+        rows = [{"id":s["id"], "changes":{"visual":"门口有人招手", "camera":"缓推"}} for s in (self.s,second)]
+        for invalid in (rows[:1], rows[::-1], [rows[0],rows[0]], [rows[0],dict(rows[1],id="outside")],
+                        [rows[0],dict(rows[1],changes={"prompt":"超出范围"})]):
+            self.assertEqual(self.finish(jid,folder,meta,invalid)["status"],"paused")
+        draft = json.loads(self.finish(jid,folder,meta,rows)["result"])
+        revised = [rows[0],dict(rows[1],changes={"visual":"笑着招手","camera":"平移"})]
+        latest = json.loads(self.finish(jid,folder,meta,revised)["result"])
+        self.assertEqual(self.adopt(jid,draft).status_code,409)
+        self.store.update(self.pid,lambda p:p["shots"][2].update(camera="用户手动改为俯拍"))
+        before = self.store.read(self.pid)
+        self.assertEqual(self.adopt(jid,latest).status_code,409)
+        self.assertEqual(self.store.read(self.pid),before)
+        jid, folder, meta = self.task(kind="optimize_segment", scope="shot")
+        draft = json.loads(self.finish(jid,folder,meta,rows)["result"])
+        self.store.update(self.pid,lambda p:p["shots"][2].update(segment=3))
+        before = self.store.read(self.pid)
+        self.assertEqual(self.adopt(jid,draft).status_code,409)
+        self.assertEqual(self.store.read(self.pid),before)
+
+    @unittest.skipUnless(export.ffmpeg(), "需要 FFmpeg")
+    def test_segment_sends_each_active_version_and_all_reference_images(self):
+        second = self.segment()
+        key = uid()
+        video = f"media/{key}.mp4"
+        export.command([export.ffmpeg(), "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=red:s=64x64:r=12:d=1", "-c:v", "libx264", str(self.store.asset(video))])
+        first_take = dict(id=key, file=video, source="万相", prompt="第一镜版本提示词")
+        second_take = dict(first_take, id=uid(), prompt="第二镜版本提示词")
+        ids = []
+        with self.store.db(write=True) as db:
+            for i in range(12):
+                aid = uid()
+                path = f"media/{aid}.png"
+                Image.new("RGB",(48,48),(i*20,30,70)).save(self.store.asset(path))
+                add_asset(db,aid,dict(name=f"道具{i+1}",category="prop",prompt="道具图"),path,"本地")
+                ids.append(aid)
+        def bind(p):
+            p["shots"][1].update(assetIds=ids[:6],packReferences=True,takes=[first_take,second_take],selected=second_take["id"])
+            p["shots"][2].update(assetIds=ids[6:],packReferences=True,takes=[first_take,second_take],selected=first_take["id"])
+        self.store.update(self.pid,bind)
+        jid, folder, meta = self.task(kind="optimize_segment", scope="prompt")
+        parts = prompt_attachments(folder,True)
+        ctx = json.loads(parts[0]["resource"]["text"])
+        self.assertEqual([i for sheet in ctx["assetSheets"] for i in sheet],list(range(1,13)))
+        self.assertEqual([(r["id"],r["version"],r["prompt"]) for r in ctx["versionReferences"]],
+                         [(self.s["id"],2,second_take["prompt"]),(second["id"],1,first_take["prompt"])])
+        self.assertEqual(len(parts),len(ctx["assetSheets"])+2)
+        self.assertTrue(all(r["sheet"] and r["row"] for r in ctx["versionReferences"]))
+        rows = [dict(id=s["id"],changes={"prompt":"道具映入画面。"}) for s in (self.s,second)]
+        draft = json.loads(self.finish(jid,folder,meta,rows)["result"])
+        self.store.update(self.pid,lambda p:p["shots"][2].update(selected=second_take["id"]))
+        self.assertEqual(self.adopt(jid,draft).status_code,409)
 
     def test_draft_compare_and_apply_for_each_scope(self):
         for scope, fields in (("shot", ["visual", "camera"]), ("prompt", ["prompt"]), ("both", list(self.changes))):

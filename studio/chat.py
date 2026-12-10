@@ -307,7 +307,7 @@ class Conversation:
                 return
             if manifest["kind"] == "scene_check":
                 staging.results(manifest, draft)
-            elif manifest["kind"] == "optimize":
+            elif manifest["kind"] in shot_optimization.KINDS:
                 shot_optimization.draft(manifest, draft)
             elif manifest["kind"] == "insert_segment":
                 segment_insert.draft(manifest, draft)
@@ -331,7 +331,7 @@ class Conversation:
                 self._add("system", "正在请创作助手补全机位检查。")
                 self._send_blocks([{"type":"text", "text":f"机位检查尚未通过：{exc} 请逐镜核对附图、清单及 contextId 后更新 result.json。"}])
                 return
-            if manifest["kind"] == "optimize":
+            if manifest["kind"] in shot_optimization.KINDS:
                 self._add("system", "正在请创作助手补全优化草案。")
                 self._send_blocks([{"type":"text", "text":f"工作台核对了本轮优化草案。{exc} 请按 optimization.fields 和原优化要求修正 result.json。"}])
                 return
@@ -403,7 +403,7 @@ class Conversation:
             if add_context:
                 self.sent_visual_context = True
             if add_context and text == "/studio-task":
-                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize", "insert_segment", "scene_check") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
+                if data.get("requireAllAssets") or data.get("kind") in ("board", "optimize", "optimize_segment", "insert_segment", "scene_check") or (data.get("kind") == "prompt" and data.get("promptCharacters")):
                     self.draft_to_check = data
                 if stage:
                     text = f"根据前段实际视频续写第 {int(stage.parent.name[5:])} 段提示词"
@@ -425,10 +425,12 @@ class Conversation:
                         text += f" · 已附 {len(data['assets'])} 张参考图"
                     if data["notes"]:
                         text += "\n" + data["notes"]
-                elif data.get("kind") == "optimize":
+                elif data.get("kind") in shot_optimization.KINDS:
                     opts = data["optimization"]
                     text = "优化" + "、".join(shot_optimization.LABELS[k] for k in opts["fields"])
-                    if data["versionReferences"]:
+                    if data["kind"] == "optimize_segment":
+                        text = f"片段 {data['segmentNumber']} · {len(data['plannedShots'])} 个分镜 · " + text
+                    elif data["versionReferences"]:
                         text += " · 参考本镜 " + "、".join(f"V{r['version']}" for r in data["versionReferences"])
                     if opts["notes"]:
                         text += "\n" + opts["notes"]

@@ -20,7 +20,7 @@ from .chat import Conversation, transcript
 from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, DEFAULT_SIZES, SIZES, CharacterPromptProblem,
                      add_asset, asset_fields, board_shot_assets, character_voice, describe_assets, prompt_characters)
 from . import audio_tool, autocut, continuity, export, image_tool, quickfilm, recordings, reference_files, segment_insert, segments, shot_optimization, staging, voice_profiles, wan_cast
-from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, edit_shot, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
+from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
 from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
 
@@ -248,6 +248,8 @@ class Agent:
             if not project["brief"].strip() and not meta.get("sourceScript"):
                 raise Problem("请填写创作简报、提供剧本，或选择参考资产图。")
             return meta, refs, BOARD + "\n" + segments.PLAN
+        if kind == "optimize_segment":
+            return shot_optimization.prepare_segment(self.store, project, sid, meta, optimization)
         if kind == "segment":
             refs = segments.prepare(self.store, project, sid, meta, match_frames)
             command = "当前任务生成整个片段，段内所有分镜共用一次视频提交。\n" + WAN
@@ -374,7 +376,7 @@ class Agent:
             except FileNotFoundError as exc:
                 raise Problem(f"找不到图{index} 的本地文件，请重新选择这张参考图。", 422) from exc
             meta["refs"].append(name)
-        if meta.get("kind") in ("prompt", "optimize", "insert_segment") or meta.get("requireContinuityPrompt"):
+        if meta.get("kind") in ("prompt", "optimize", "optimize_segment", "insert_segment") or meta.get("requireContinuityPrompt"):
             rows = [*meta.get("previousShots", []), *meta.get("versionReferences", [])]
             continuity.write_sheets(folder, rows, self.store.asset, self.store.root / "cache/continuity")
             for side, source in meta.get("frameNeighbors", {}).items():
@@ -393,7 +395,7 @@ class Agent:
         spec = self.providers()
         provider = {"id": spec["textModel"], "name": "DeepSeek V4.1 Flash · 百炼套餐",
                     "baseUrl": spec["textBase"], "envKey": ENV_KEY}
-        if kind in ("prompt", "optimize", "insert_segment", "quick", "autocut", "scene_check") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
+        if kind in ("prompt", "optimize", "optimize_segment", "insert_segment", "quick", "autocut", "scene_check") or (kind == "board" and refs) or meta.get("requireContinuityPrompt"):
             provider["generationConfig"] = {"modalities": {"image": True}}
         atomic_json(commands.parent / "settings.json", {
             "security": {"auth": {"selectedType": "openai"}}, "model": {"name": provider["id"]},
@@ -447,8 +449,8 @@ class Agent:
                 insert_assets = selected_assets(con, insertion.get("assetIds", []), p["shotAssets"], max_count=None)
             elif insertion is not None:
                 raise Problem("插入位置仅适用于追加片段草案。")
-            if optimization is not None and kind != "optimize":
-                raise Problem("优化选项仅用于镜头优化任务。")
+            if optimization is not None and kind not in shot_optimization.KINDS:
+                raise Problem("优化选项仅用于分镜或片段优化任务。")
             if shot_notes is not None and kind != "video":
                 raise Problem("本次微调要求仅适用于生成当前分镜。")
             if match_frames is not None:
@@ -589,7 +591,7 @@ class Agent:
                 self.launch(jid, new=True)
         except Exception as exc:
             self.store.set_job(jid, "error", str(exc)[:500])
-            if roles or kind in ("autocut", "video", "segment", "insert_segment", "scene_check", "scene_view"):
+            if roles or kind in ("autocut", "video", "segment", "optimize_segment", "insert_segment", "scene_check", "scene_view"):
                 return jid  # The prepared inputs are durable. The user can resume this task.
             raise
         return jid
@@ -714,7 +716,7 @@ class Agent:
             task_settings = read_json(settings)
             model = task_settings["model"]["name"]
             args = self.cli() + ["--acp", "--auth-type", "openai", "--model", model, "--approval-mode", "default"]
-            visual_job = job["kind"] in ("prompt", "optimize", "insert_segment", "quick", "autocut", "scene_check") or bool(job["brief_assets"]) or (
+            visual_job = job["kind"] in ("prompt", "optimize", "optimize_segment", "insert_segment", "quick", "autocut", "scene_check") or bool(job["brief_assets"]) or (
                 job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")) or (
                 job["kind"] in ("video", "segment") and read_json(folder / "input.json").get("requireContinuityPrompt"))
             with self.legacy_prompt_inputs(folder, job) as upgrade, self.store.db(write=True) as con:
@@ -873,8 +875,9 @@ class Agent:
                             self.cut_result_stamps[jid] = stamp
                     return
             if cut or not result.is_file():
-                if job["kind"] == "insert_segment" and job["status"] == "ready":
-                    self.store.set_job(jid, "paused", "等待会话写入最新的追加草案。", expected="ready")
+                if job["kind"] in ("insert_segment", "optimize_segment") and job["status"] == "ready":
+                    label = "优化草案" if job["kind"] == "optimize_segment" else "追加草案"
+                    self.store.set_job(jid, "paused", f"等待会话写入最新的{label}。", expected="ready")
                     return
                 if job["kind"] == "lipsync":
                     if job["status"] == "running" and not process_alive(job["owner"]) and not process_alive(job["chat_owner"]):
@@ -1051,7 +1054,7 @@ class Agent:
                             data["assetLabels"] = {a["id"]: f"{a['category']}「{a['name']}」" for a in assets}
                     elif job["kind"] == "insert_segment":
                         data = segment_insert.draft(read_json(folder / "input.json"), out)
-                    elif job["kind"] == "optimize":
+                    elif job["kind"] in shot_optimization.KINDS:
                         data = shot_optimization.draft(read_json(folder / "input.json"), out)
                     else:
                         prompt = string(out.get("prompt"))
@@ -1078,10 +1081,10 @@ class Agent:
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 # The agent may still be writing or correcting its file.
                 segment_board = job["kind"] == "board" and "segmentDurations" in continuity.archived_input(folder / "input.json")
-                if job["status"] != "ready" or segment_board or job["kind"] in ("optimize","insert_segment","scene_view") or isinstance(exc, CharacterPromptProblem):
+                if job["status"] != "ready" or segment_board or job["kind"] in ("optimize","optimize_segment","insert_segment","scene_view") or isinstance(exc, CharacterPromptProblem):
                     message = f"等待会话补全结果：{str(exc)[:160]}"
                     if job["status"] != "paused" or job["message"] != message:
-                        saved_draft = job["result"] if job["kind"] in ("board", "prompt", "optimize") else None
+                        saved_draft = job["result"] if job["kind"] in ("board", "prompt", "optimize", "optimize_segment") else None
                         self.store.set_job(jid, "paused", message, result=saved_draft, expected=job["status"])
 
     def adopt(self, jid, source_digest=None):
@@ -1089,7 +1092,7 @@ class Agent:
             self.sync(self.store.job(jid))
         with self.store.db(write=True) as con:
             job = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-            if job and job["kind"] in ("insert_segment", "scene_view") and job["status"] == "done":
+            if job and job["kind"] in ("insert_segment", "scene_view", "optimize_segment") and job["status"] == "done":
                 if source_digest == json.loads(job["result"])["sourceDigest"]:
                     return self.store.get(con, job["project"])
                 raise Problem("这条草案已经导入。", 409)
@@ -1148,22 +1151,14 @@ class Agent:
                 else:
                     edit_project(p, brief)
                 p.update(script=out["script"], shots=out["shots"], briefAssetIds=ids)
-            elif job["kind"] == "optimize":
+            elif job["kind"] in shot_optimization.KINDS:
                 if source_digest != out["sourceDigest"]:
                     raise Problem("优化草案已更新，请重新预览后采用。", 409)
-                shot = shot_by_id(p, job["shot"])
-                current, _, _ = self.prepare(p, "optimize", shot["id"], optimization=out["optimization"])
+                current, _, _ = self.prepare(p, job["kind"], job["shot"], optimization=out["optimization"])
                 if current["contextId"] != out["contextId"]:
-                    raise Problem("分镜原文、参考画面或创作资料已更改，请根据最新内容重新优化。", 409)
-                edit_shot(shot, out["changes"])
-                if "prompt" in out["changes"]:
-                    history = current["previousShots"]
-                    next_head = current.get("frameNeighbors", {}).get("next") if history else None
-                    shot["promptContext"] = {"history": continuity.shot_signature(history, p, shot, next_head),
-                                             "text": hashlib.sha256(shot["prompt"].encode()).hexdigest()}
-                elif shot["prompt"] and out["changes"] != out["before"]:
-                    # The existing prompt still describes the shot before this director's edit.
-                    shot["promptContext"] = {"refineText": hashlib.sha256(shot["prompt"].encode()).hexdigest()}
+                    raise Problem("分镜内容、顺序或参考资料已更改，请根据最新内容重新优化。", 409)
+                edits = out["shots"] if job["kind"] == "optimize_segment" else [dict(id=job["shot"], **out)]
+                shot_optimization.apply_changes(self.store, p, edits, current["previousShots"])
             else:
                 shot = shot_by_id(p, job["shot"])
                 if "contextId" in out:
@@ -1181,6 +1176,9 @@ class Agent:
             self.store.put(con, p)
             result = json.dumps({"project": p["id"]}) if job["kind"] == "board" else None
             message = "已采用"
+            if job["kind"] == "optimize_segment":
+                result = json.dumps({"segmentNumber":out["segmentNumber"], "sourceDigest":source_digest})
+                message = f"片段 {out['segmentNumber']} 的 {len(out['shots'])} 个分镜已采用优化草案"
             if imported:
                 result = json.dumps(imported)
                 message = f"已导入片段 {imported['segment']} · {len(imported['shotIds'])} 个分镜"

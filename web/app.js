@@ -44,7 +44,9 @@ const fieldText=(name,value,attrs="")=>`<input data-field="${name}" value="${esc
 const area=(name,value,rows=3,placeholder="")=>`<textarea id="shot-${name}" data-field="${name}" rows="${rows}" maxlength="12000" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`;
 const kinds={board:"生成剧本与分镜",insert_segment:"追加片段分镜",prompt:"生成提示词",optimize:"AI 编写与优化",video:"生成镜头",segment:"生成片段",lipsync:"录音对口型",rough:"整片试拍",image:"生成资产图",quick:"快速出片",export:"本地导出",speech:"生成配音",music:"生成配乐",autocut:"AI 自动剪辑"};
 Object.assign(kinds,{scene_check:"检查片段机位",scene_view:"补充场景机位图"});
-const reviewLabels={optimize:"预览镜头草案",insert_segment:"预览追加片段",scene_view:"预览机位图"};
+const isOptimization=kind=>kind==="optimize"||kind==="optimize_segment";
+kinds.optimize_segment="整段分镜优化";
+const reviewLabels={optimize:"预览镜头草案",optimize_segment:"预览片段草案",insert_segment:"预览追加片段",scene_view:"预览机位图"};
 const statuses={running:"进行中",paused:"待继续",ready:"待采用",done:"已完成",error:"需要处理",closed:"已关闭"};
 
 async function api(path,method="GET",data){
@@ -378,11 +380,12 @@ function segmentRefs(shots){
   }
   return Array.from(files,([file,names])=>({file,name:[...names].join("、")}));
 }
-function segmentContents(shots){
+function segmentContents(shots,showVersions=false){
   let time=0;
   return '<ol class="segment-plan">'+shots.map(s=>{
     const start=time;time+=s.duration;
-    return `<li><span>${start}–${time} 秒</span>${esc(s.title)}</li>`;
+    const version=showVersions?s.takes.findIndex(t=>t.id===s.selected)+1:0;
+    return `<li><span>${start}–${time} 秒</span>${esc(s.title)}${version?" · V"+version:""}</li>`;
   }).join("")+'</ol>';
 }
 function videoReferenceGallery(refs){
@@ -653,6 +656,10 @@ function resumeAction(job){
     button("resume","继续原任务","light","",`data-id="${job.id}"`);
 }
 function jobTitle(j){
+  if(j.kind==="optimize_segment"){
+    const number=jobResult(j).segmentNumber||(S.p?.id===j.project&&segmentFor(j.shot)?.number);
+    return number?"优化片段 "+number:kinds.optimize_segment;
+  }
   if(j.kind==="segment"){
     const number=jobResult(j).segment||(S.p?.id===j.project&&segmentFor(j.shot)?.number);
     return number?"生成片段 "+number:kinds.segment;
@@ -812,11 +819,11 @@ function chatResult(){
   el.innerHTML=`<span>${esc(j.videoDeleted?"视频已删除":j.message)}</span>${actions}`;
 }
 async function openChat(id,kind,assetName=""){
-  const j=S.jobs.find(j=>j.id===id)||historyRows?.find(j=>j.id===id)||{id,kind,shot:["video","segment","lipsync","prompt","optimize","speech"].includes(kind)?S.sid:null,status:"running"};
+  const j=S.jobs.find(j=>j.id===id)||historyRows?.find(j=>j.id===id)||{id,kind,project:S.p?.id,shot:["video","segment","lipsync","prompt","optimize","optimize_segment","speech"].includes(kind)?S.sid:null,status:"running"};
   const target=S.p.shots.find(s=>s.id===j.shot);
   await go("chat");
   const chatJob=j.kind==="image"?{...j,assetName:assetName||library.byId(id)?.name}:j;
-  const opened=taskChat.open(chatJob,j.kind==="segment"?jobTitle(j):kinds[j.kind]+(target?" · "+target.title:""));
+  const opened=taskChat.open(chatJob,["segment","optimize_segment"].includes(j.kind)?jobTitle(j):kinds[j.kind]+(target?" · "+target.title:""));
   chatResult();
   await opened;
 }
@@ -1078,33 +1085,62 @@ function frameDialog(sid,group,checkCamera){
   checkImages();
 }
 const optimizationLabels={visual:"画面描述",camera:"景别与运镜",prompt:"万相生成提示词"};
-function optimizationDialog(s,saved={}){
+function optimizationDialog(s,saved={},kind="optimize"){
+  const group=segmentFor(s.id),shots=segmentShots(group);
   const ids=new Set(saved.takeIds??(s.selected?[s.selected]:[]));
   const versions=s.takes.map((v,i)=>`<label class="optimization-take"><input type="checkbox" name="opt-take" value="${esc(v.id)}" ${ids.has(v.id)?"checked":""}>V${i+1}${v.id===s.selected?" · 使用中":""}</label>`).join("");
   const scopes=[["both","画面、运镜和提示词"],["shot","仅画面与运镜"],["prompt","仅提示词"]];
-  const selectedScope=saved.scope||(!s.prompt&&(s.visual||s.camera)?"prompt":"both");
-  const scope=`<select name="opt-scope">${scopes.map(([key,text])=>`<option value="${key}" ${key===selectedScope?"selected":""}>${text}</option>`).join("")}</select>`;
+  const shotScope=!s.prompt&&(s.visual||s.camera)?"prompt":"both";
+  const scope=`<select name="opt-scope">${scopes.map(([key,text])=>`<option value="${key}">${text}</option>`).join("")}</select>`;
+  const target=`<select name="opt-target"><option value="optimize">当前分镜 · ${esc(s.title)}</option><option value="optimize_segment">整个片段 ${group.number} · ${shots.length} 个分镜 · ${group.duration} 秒</option></select>`;
   const refs=promptRefs(s);
-  modal(kinds.optimize,`<p class="modal-copy">DeepSeek 会参考「${esc(s.title)}」的镜头文字和画面，补写空白内容或修改原稿。你可以预览后采用。</p>
-    ${field("编写范围",scope)}
+  modal(kinds.optimize,`${field("优化对象",target)}<p class="hint" id="opt-description"></p>
+    ${field("编写内容",scope)}
     ${field("创作要求（可选）",`<textarea name="opt-notes" rows="3" maxlength="4000" placeholder="例如，保留构图，写清人物从转身到推门的动作。">${esc(saved.notes||"")}</textarea>`)}
-    ${versions?`<fieldset class="optimization-versions"><legend>参考本镜视频版本（可多选）</legend><div>${versions}</div><p class="hint">每个版本取开头、中段、结尾三帧。有原提示词时也会一并参考。</p></fieldset>`:""}
-    ${refs.length?`<div class="field-title">本镜参考图 · ${refs.length} 张</div>${referenceGallery(refs,"优化使用的本镜参考图")}`:""}`,
-    button("close","取消")+button("launch","生成草案","accent","spark",`data-kind="optimize" data-project="${esc(S.p.id)}" data-id="${esc(s.id)}" data-revision="${S.p.revision}"`));
+    <div id="opt-shot-sources">${versions?`<fieldset class="optimization-versions"><legend>参考本镜视频版本（可多选）</legend><div>${versions}</div><p class="hint">每个版本取开头、中段、结尾三帧。有原提示词时也会一并参考。</p></fieldset>`:""}
+    ${refs.length?`<div class="field-title">本镜参考图 · ${refs.length} 张</div>${referenceGallery(refs,"优化使用的本镜参考图")}`:""}</div><div id="opt-segment-sources" hidden></div>`,
+    button("close","取消")+button("launch","生成草案","accent","spark",`data-kind="${kind}" data-project="${esc(S.p.id)}" data-id="${esc(s.id)}" data-revision="${S.p.revision}"`));
+  const pick=$('#dialog [name="opt-target"]'),fields=$('#dialog [name="opt-scope"]'),wholeSources=$("#opt-segment-sources");
+  let chosenScope=saved.scope;
+  function showTarget(){
+    const whole=pick.value==="optimize_segment";
+    fields.value=chosenScope||(whole?"both":shotScope);
+    $("#opt-description").textContent=whole?"DeepSeek 会统筹整段节奏、动作和镜头衔接，参考各镜选用的视频版本。生成后可逐镜对照草案。":
+      "DeepSeek 会参考本镜文字和画面编写草案，供你预览后采用。";
+    $("#opt-shot-sources").hidden=whole;
+    wholeSources.hidden=!whole;
+    if(whole&&!wholeSources.childElementCount){
+      const images=segmentRefs(shots);
+      wholeSources.innerHTML=segmentContents(shots,true)+(images.length?`<div class="field-title">片段参考图 · ${images.length} 张</div>${referenceGallery(images,"优化使用的片段参考图")}`:"");
+    }
+    $('#dialog [data-do="launch"]').dataset.kind=pick.value;
+  }
+  pick.value=kind;pick.onchange=showTarget;fields.onchange=()=>{chosenScope=fields.value};
+  showTarget();
+}
+function optimizationComparison(edit){
+  const fields=Object.keys(optimizationLabels).filter(k=>Object.hasOwn(edit.changes,k));
+  return fields.map(k=>`<section class="optimization-change"><h3>${optimizationLabels[k]}</h3><div class="optimization-pair">
+    <div><small>原文</small><p>${esc(edit.before[k]||"（空）")}</p></div><div><small>草案</small><p>${esc(edit.changes[k])}</p></div></div></section>`).join("");
 }
 function previewOptimization(job,draft){
-  const fields=Object.keys(optimizationLabels).filter(k=>Object.hasOwn(draft.changes,k));
-  const changes=fields.map(k=>`<section class="optimization-change"><h3>${optimizationLabels[k]}</h3><div class="optimization-pair">
-    <div><small>原文</small><p>${esc(draft.before[k]||"（空）")}</p></div><div><small>草案</small><p>${esc(draft.changes[k])}</p></div></div></section>`).join("");
-  const versions=draft.versions.map(n=>"V"+n).join("、");
-  const s=S.p.shots.find(item=>item.id===job.shot);
+  const whole=job.kind==="optimize_segment";
+  let content;
+  if(whole){
+    content=`<p class="secondary">片段 ${draft.segmentNumber} · ${draft.shots.length} 个分镜 · ${draft.duration} 秒</p>`+
+      draft.shots.map((s,i)=>`<details class="optimization-shot" ${i===0?"open":""}><summary>镜头 ${pad(s.number)} · ${esc(s.title)} · ${s.start}–${s.start+s.duration} 秒</summary>${optimizationComparison(s)}</details>`).join("");
+  }else{
+    const versions=draft.versions.map(n=>"V"+n).join("、");
+    const s=S.p.shots.find(item=>item.id===job.shot);
+    content=`<p class="secondary">${esc(s?.title||"")}${versions?" · 参考本镜 "+esc(versions):""}</p>`+optimizationComparison(draft);
+  }
   const target=`data-id="${esc(job.id)}" data-project="${esc(job.project)}" data-shot="${esc(job.shot)}" data-digest="${esc(draft.sourceDigest)}"`;
-  modal(reviewLabels.optimize,`<div class="optimization-preview"><p class="secondary">${esc(s?.title||"")}${versions?" · 参考本镜 "+esc(versions):""}</p>${changes}</div>`,
-    button("close","返回")+button("adopt","采用草案","accent","check",target));
+  modal(reviewLabels[job.kind],`<div class="optimization-preview">${content}</div>`,
+    button("close","返回")+button("adopt",whole?"采用整段草案":"采用草案","accent","check",target));
 }
 async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
   const pid=boardBrief?boardBrief.pid:S.p.id,page=S.page,oneShot=kind==="video",
-    single=oneShot||kind==="optimize"||kind==="segment",video=oneShot||kind==="segment"||kind==="rough";
+    single=oneShot||isOptimization(kind)||kind==="segment",video=oneShot||kind==="segment"||kind==="rough";
   await flush();
   const [config,profiles]=await Promise.all([api("/api/settings"),video&&!(kind==="segment"&&options.matchFrames)?api("/api/voice-profiles"):[]]);
   const current=boardBrief?currentBrief(boardBrief)&&!boardBrief.form.inert:S.p?.id===pid&&S.page===page;
@@ -1123,7 +1159,7 @@ async function startCloud(kind,sid=S.sid,boardBrief=null,options={}){
   const group=kind==="segment"?segmentFor(sid):null;
   const shots=group?segmentShots(group):single?[shot()]:S.p?.shots||[];
   const history=single?earlierShots(shots[0]):[],title=oneShot?"生成当前分镜":group?"生成片段 "+group.number:kinds[kind],clip=group?group.duration:single?shot().duration:total();
-  if(kind==="optimize")return optimizationDialog(shot(),options.optimization);
+  if(isOptimization(kind))return optimizationDialog(shot(),options.optimization,kind);
   if(group&&clip<2)throw Error("当前片段只有 1 秒，万相至少需要 2 秒。请延长分镜或调整分镜顺序。");
   if(group&&options.matchFrames)return frameDialog(sid,group,options.checkCamera);
   if(kind==="rough"&&(!clip||clip>30))throw Error("整片试拍支持 2–30 秒，较长剧本请在分镜工作台按片段生成。");
@@ -1530,10 +1566,10 @@ async function perform(a,el){
       const cameraCheck=el.closest("dialog").querySelector('[name="checkCamera"]');
       if(cameraCheck)request.checkCamera=cameraCheck.checked;
       if(draft?.useProjectScript)request.boardBrief={...draft.values,useProjectScript:true};
-      if(kind==="optimize"){
+      if(isOptimization(kind)){
         const dialog=el.closest("dialog");
-        request.optimization={scope:dialog.querySelector("[name=opt-scope]").value,notes:dialog.querySelector("[name=opt-notes]").value,
-          takeIds:Array.from(dialog.querySelectorAll("[name=opt-take]:checked"),node=>node.value)};
+        request.optimization={scope:dialog.querySelector("[name=opt-scope]").value,notes:dialog.querySelector("[name=opt-notes]").value};
+        if(kind==="optimize")request.optimization.takeIds=Array.from(dialog.querySelectorAll("[name=opt-take]:checked"),node=>node.value);
       }
       if(el.matchFrames)request.matchFrames=el.matchFrames;
       if(kind==="video")request.shotNotes=$("#shot-notes").value.trim();
@@ -1554,7 +1590,7 @@ async function perform(a,el){
         }
         if(err.status===409&&draft)return reviewChangedBrief(draft,err);
         if(err.status===409&&S.p?.id===project&&(!id||S.sid===id)&&el.closest("dialog[open]")){
-          if(kind==="optimize")await startCloud(kind,id,null,{optimization:request.optimization});
+          if(isOptimization(kind))await startCloud(kind,id,null,{optimization:request.optimization});
           else if(["video","segment","rough"].includes(kind))await startCloud(kind,id||null,null,{
             matchFrames:el.matchFrames,shotNotes:request.shotNotes,cast:el.castOverrides,edits:request.voiceLines,checkCamera:request.checkCamera});
           else if(id)await startCloud(kind,id);
@@ -1579,7 +1615,7 @@ async function perform(a,el){
       await refreshTasks();break}
     case "close-job":await api("/api/jobs/"+el.dataset.id+"/close","POST",{});await refreshTasks();break;
     case "review":{await poll();const j=S.jobs.find(j=>j.id===el.dataset.id);if(j?.status!=="ready"||!j.result){await refreshTasks();break;}const d=JSON.parse(j.result);
-      if(j.kind==="optimize")return previewOptimization(j,d);
+      if(isOptimization(j.kind))return previewOptimization(j,d);
       if(j.kind==="insert_segment")return previewInsertion(j,d,{modal,button,esc});
       if(j.kind==="scene_view")return staging.review(j,d);
       let preview=d.prompt||d.script;

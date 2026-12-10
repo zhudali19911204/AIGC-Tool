@@ -142,6 +142,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         fields = ("segmentNumber", "duration", "plannedShots")
     elif data.get("kind") == "insert_segment":
         fields = ("script", "target", "notes", "insertNumber", "adjacent", "assets")
+    elif data.get("kind") == "optimize_segment":
+        fields = ("segmentNumber", "duration", "optimization", "script", "nextShot")
     elif data.get("kind") == "optimize":
         fields = ("shot", "optimization", "script")
     else:
@@ -184,7 +186,9 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if videos:
         ref_order = "本镜参考图表按 assetSheets 页序排列。" if sheets else "本镜参考图依 referenceLabels 排列。"
         context["historyLayout"] = ref_order + "历史画面表依 sheet 编号，row 从上到下，每行从左到右为开头、中段和收尾。"
-        if versions:
+        if versions and data.get("kind") == "optimize_segment":
+            context["historyLayout"] += " versionReferences 是段内各分镜当前选用的视频，用镜号和 sheet、row 找到对应画面。"
+        elif versions:
             context["historyLayout"] += " 前镜与本镜各版本按各自的 sheet、row 定位。带有「本镜历史版本」的行供对照本镜原有画面。"
     if neighbors:
         context["frameNeighbors"] = {side: {k: src[k] for k in ("number", "version", "title")}
