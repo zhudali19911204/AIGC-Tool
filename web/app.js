@@ -224,7 +224,7 @@ function render(){
   const view=!S.p&&projectPages.includes(S.page)?"empty":page;
   for(const page of ["board","brief","jobs","chat","assets","videos","settings","quick","empty"])$("#"+page+"-view").hidden=view!==page;
   if(view==="empty"){status("本地工作台");return;}
-  if(S.page==="board"){timeline();inspector();stage();updateTransport();}
+  if(S.page==="board"){timeline();inspector();stage();updatePreviewProgress();}
   if(S.page==="brief")briefPage();
   if(S.page==="jobs")jobsPage();
   if(S.page==="chat")chatResult();
@@ -332,31 +332,65 @@ function stage(){
   const ix=S.p.shots.findIndex(s=>s.id===S.sid)+1;
   const s=shot(),v=chosen(s),ref=previewImage(s),key=[s?.id,ix,ref,v?.id].join("|");
   if(stageKey===key)return;stageKey=key;
+  $("#screen-video")?.pause();
   let media="";
   if(v)media=`<video id="screen-video" src="${url(v.file)}" playsinline preload="metadata"></video>`;
   else if(ref)media=`<img src="${url(ref)}" alt="${esc(s.title)}的参考画面">`;
   $("#preview-frame").innerHTML=(media?`<div class="frame-media">${media}</div>`:`<div class="empty-stage">${icon("image")}<div>${s?"添加参考图或生成视频":"还没有分镜"}</div></div>`)+(s?`<div class="stage-tag"><span class="stage-no">SHOT ${pad(ix)}</span><span>·</span>${v?"视频版本":"分镜预演"}</div>`:"");
   const video=$("#screen-video");
-  if(video){video.muted=S.muted;video.addEventListener("loadedmetadata",()=>{video.currentTime=Math.max(0,Math.min(S.time-startOf(s.id),video.duration||0));if(S.playing)video.play().catch(()=>{});},{once:true});}
+  if(video){
+    video.muted=S.muted;
+    video.addEventListener("loadedmetadata",()=>{
+      if(!video.isConnected||s.id!==S.sid)return;
+      video.currentTime=Math.max(0,Math.min(S.time-startOf(s.id),video.duration||0));
+      if(S.playing)video.play().catch(()=>{});
+    },{once:true});
+  }
 }
-function updateTransport(){
+function updatePreviewProgress(){
   const end=total();$("#time").textContent=tc(S.time)+" / "+tc(end);
   const slider=$("#scrub");slider.max=String(end||1);slider.value=String(S.time);
-  document.querySelector('[data-do="play"]').innerHTML=icon(S.playing?"pause":"play");
-  document.querySelector('[data-do="mute"]').innerHTML=icon(S.muted?"mute":"volume");
 }
-function pause(){S.playing=false;cancelAnimationFrame(frame);$("#screen-video")?.pause();if($("#scrub"))updateTransport()}
+function setPreviewButton(action,glyph,label){
+  const button=$(`.transport [data-do="${action}"]`);
+  for(const graphic of button.querySelectorAll("[data-icon]"))graphic.hidden=graphic.dataset.icon!==glyph;
+  button.title=label;
+  button.setAttribute("aria-label",label);
+}
+function pause(){
+  S.playing=false;
+  cancelAnimationFrame(frame);
+  $("#screen-video")?.pause();
+  setPreviewButton("play","play","播放预览");
+}
 function seek(t,scroll=false){
   S.time=Math.max(0,Math.min(total(),t));
   let end=0;const s=S.p.shots.find(s=>{end+=s.duration;return S.time<end})||S.p.shots.at(-1);
   if(s&&s.id!==S.sid){S.sid=s.id;timeline();inspector();stage();if(scroll)$(".shot-card.selected")?.scrollIntoView({block:"nearest",inline:"nearest"});}
-  updateTransport();
+  updatePreviewProgress();
 }
 async function playback(){
-  await flush();if(S.playing){pause();return}if(!total())return;
-  if(S.time>=total())seek(0);S.playing=true;lastTick=performance.now();
-  const vid=$("#screen-video");if(vid){vid.currentTime=Math.min(vid.duration||0,S.time-startOf(S.sid));vid.play().catch(()=>{});}
-  function tick(t){if(!S.playing)return;const n=S.time+(t-lastTick)/1000;lastTick=t;seek(n,true);if(n>=total())pause();else frame=requestAnimationFrame(tick)}
+  if(S.playing){pause();return;}
+  const load=projectLoad;
+  await flush();
+  if(S.playing||load!==projectLoad||S.page!=="board"||!total())return;
+  if(S.time>=total())seek(0);
+  S.playing=true;
+  lastTick=performance.now();
+  setPreviewButton("play","pause","暂停预览");
+  const video=$("#screen-video");
+  if(video){
+    video.currentTime=Math.min(video.duration||0,S.time-startOf(S.sid));
+    video.play().catch(()=>{});
+  }
+  function tick(now){
+    if(!S.playing)return;
+    const time=S.time+(now-lastTick)/1000;
+    lastTick=now;
+    seek(time,true);
+    if(time>=total())pause();
+    else frame=requestAnimationFrame(tick);
+  }
   frame=requestAnimationFrame(tick);
 }
 function promptRefs(s){
@@ -476,7 +510,7 @@ async function saveEdits(){
       if(S.p?.id!==pid)return;
       S.p=Object.assign(p,formatEdits);header();
       if(!isFormat){
-        timeline();updateTransport();
+        timeline();updatePreviewProgress();
         const actions=$(".inspector-foot .shot-generate-actions");
         if(actions&&shot()&&edits.duration!==undefined)actions.innerHTML=segmentButtons(shot());
       }
@@ -883,7 +917,7 @@ async function addVoiceSample(inLibrary=false){
       const data=new FormData();data.set("name",name);data.set("file",file);
       const profile=await api("/api/voice-profiles","POST",data);
       if(active()&&form.closest("dialog[open]")){
-        close();await library.refresh();
+        close();library.showAddedVoice(profile);
         toast(profile.status==="ready"?"音色已加入资产库":"音色已保存，可在资产库查看准备状态");
       }
     }});
@@ -1226,7 +1260,7 @@ function refreshBoard(p){
   S.p=p;
   S.time=S.sid?startOf(S.sid)+offset:0;
   header();
-  if(S.page==="board"){stage();timeline();inspector();updateTransport();}
+  if(S.page==="board"){stage();timeline();inspector();updatePreviewProgress();}
 }
 async function openExport(direct=false,draft={},focusScore=false){
   const pid=S.p.id, current=await api(root());
@@ -1416,7 +1450,13 @@ async function perform(a,el){
   if(a==="project"){S.page="board";return openProject(el.dataset.id);}
   if(a.startsWith("quick-")){await flush();return quick.handle(a,el)}
   if(a==="play"){await playback();return}
-  if(a==="mute"){S.muted=!S.muted;const v=$("#screen-video");if(v)v.muted=S.muted;updateTransport();return}
+  if(a==="mute"){
+    S.muted=!S.muted;
+    const video=$("#screen-video");
+    if(video)video.muted=S.muted;
+    setPreviewButton("mute",S.muted?"mute":"volume",S.muted?"取消静音":"静音");
+    return;
+  }
   if(a==="full"){if(document.fullscreenElement)await document.exitFullscreen();else await $("#stage-wrap").requestFullscreen();return}
   await flush();
   if(a!=="select"&&S.playing)pause();

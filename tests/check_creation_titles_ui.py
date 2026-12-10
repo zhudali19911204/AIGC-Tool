@@ -11,12 +11,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import create_app
-from studio import export
+from studio import export, voice_profiles
 from studio.assets import add_asset
 from studio.store import Problem, new_shot, uid
 from PIL import Image
 from werkzeug.serving import WSGIRequestHandler, make_server
 import webview
+from test_soundtrack import tone
 
 
 class Quiet(WSGIRequestHandler):
@@ -257,6 +258,56 @@ def check(window, store, asset_id):
     assert store.asset(files[0]).is_file() and store.asset(files[2]).is_file()
     assert store.read(generated_id)["shots"][0]["takes"] == takes[:1]
     check_batch_videos(store, files, generated_id, saved_id, js, click, wait)
+    check_voice_library(store, js, click, wait)
+
+
+def check_voice_library(store, js, click, wait):
+    sample = "media/" + uid() + ".wav"
+    store.asset(sample).write_bytes(tone(320, 6))
+    click('#nav [data-page=assets]')
+    click('.library-types [data-category=voice]')
+    js("""const search=document.querySelector('#library-search'); search.value='旧搜索';
+        search.dispatchEvent(new Event('input', {bubbles:true}));""")
+    click('#assets-view [data-do=library-new-voice]')
+    wait("!!document.querySelector('dialog[open] #recording-form')")
+    js("""(() => {
+        const form=document.querySelector('#recording-form'), source=form.elements.source;
+        form.elements.voiceName.value='试录旁白';
+        source.value='file'; source.dispatchEvent(new Event('change'));
+        fetch(%s).then(r=>r.blob()).then(blob=>{
+            const files=new DataTransfer();
+            files.items.add(new File([blob], '旁白.wav', {type:'audio/wav'}));
+            form.elements.file.files=files.files;
+            form.elements.file.dispatchEvent(new Event('change'));
+        });
+    })()""" % json.dumps("/media/" + sample))
+    click('dialog [data-do=apply-recording]')
+    wait("!document.querySelector('dialog').open && document.querySelector('.voice-card strong')?.textContent==='试录旁白'")
+    voice_id = js("document.querySelector('.voice-card').dataset.voiceId")
+    card = f'.voice-card[data-voice-id="{voice_id}"]'
+    audio = js("document.querySelector('.voice-card audio').src")
+    click(card + ' [data-do=asset-rename-voice]')
+    wait("document.querySelector('#voice-name-form')?.elements.name.value==='试录旁白'")
+    js("document.querySelector('#voice-name-form').elements.name.value='片尾 & 旁白'")
+    click('dialog [data-do=asset-save-voice-name]')
+    wait("!document.querySelector('dialog').open && document.querySelector('.voice-card strong')?.textContent==='片尾 & 旁白'")
+    assert js("document.querySelector('.voice-card audio').src") == audio
+    click('.library-types [data-category=character]')
+    click('#assets-view [data-do=asset-upload]')
+    option = f'#asset-form [name=voice] option[value="profile:{voice_id}"]'
+    wait(f"document.querySelector({json.dumps(option)})?.textContent==='片尾 & 旁白'")
+    click('dialog .form-actions [data-do=close]')
+    click('.library-types [data-category=voice]')
+    click(card + ' [data-do=asset-ask-delete-voice]')
+    wait("document.querySelector('dialog[open] .modal-copy')?.textContent.includes('片尾 & 旁白')")
+    click('dialog .form-actions [data-do=close]')
+    wait("!document.querySelector('dialog').open")
+    click('.library-types [data-category=""]')
+    click(card + ' [data-do=asset-ask-delete-voice]')
+    click('dialog [data-do=asset-delete-voice]')
+    wait("!document.querySelector('dialog').open && !document.querySelector('.voice-card')")
+    click('.library-types [data-category=voice]')
+    assert js("document.querySelector('#asset-grid .empty').textContent.includes('还没有音色')")
 
 
 def check_batch_videos(store, files, first_project, second_project, js, click, wait):
@@ -329,7 +380,7 @@ def main():
         Image.new("RGB", (16, 16)).save(store.asset(file))
         with store.db(write=True) as db:
             add_asset(db, asset_id, {"name": "原场景", "category": "scene", "prompt": ""}, file, "测试")
-        app.view_functions["settings"] = lambda: {"hasKey": True, "qwen": True}
+        app.view_functions["settings"] = lambda: {"hasKey": True, "qwen": True, "hasUploadKey": True}
         server = make_server("127.0.0.1", 0, app, threaded=True, request_handler=Quiet)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         window = webview.create_window("新简报验证", f"http://127.0.0.1:{server.server_port}", hidden=True)
@@ -344,7 +395,9 @@ def main():
                 window.destroy()
 
         try:
-            with patch.object(agent, "launch"), patch.object(agent, "require_ready", side_effect=[
+            with patch.object(agent, "upload_key", return_value="sk-voice-test"), patch.object(voice_profiles, "remote", side_effect=[
+                {"output": {"voice_id": "test-profile"}}, {"output": {"status": "OK"}},
+            ]), patch.object(agent, "launch"), patch.object(agent, "require_ready", side_effect=[
                 Problem("本地模拟暂时失败", 503), None, None, None, None,
             ]):
                 webview.start(run, gui="edgechromium", storage_path=str(Path(temp) / "browser"))
@@ -354,7 +407,7 @@ def main():
             agent.shutdown()
         if errors:
             raise AssertionError(errors[0])
-        print("PASS: brief, asset import, shot selection, video filters, favorites, single and bulk deletion")
+        print("PASS: brief, asset import, shot selection, video filters, favorites, single and bulk deletion, voice creation, rename and deletion")
 
 
 if __name__ == "__main__":

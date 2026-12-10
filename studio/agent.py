@@ -964,14 +964,15 @@ class Agent:
                 elif job["kind"] == "image":
                     image_spec = read_json(folder / "input.json")
                     fields = asset_fields(image_spec, require_prompt=True)
-                    if image_spec.get("voice"):
-                        fields["voice"] = image_spec["voice"]
                     file = "media/" + jid + ".png"
                     dest = self.store.asset(file)
                     with self.store.db(write=True) as con:
                         row = con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
                         if not row or row["status"] not in ("running", "paused", "error"):
                             return
+                        voice = image_spec.get("voice")
+                        if voice and voice_profiles.voice_name(con, voice, missing_ok=True):
+                            fields["voice"] = voice
                         source = dest if dest.is_file() else folder / "asset.png"
                         image_tool.validate_png(source)
                         if source != dest:

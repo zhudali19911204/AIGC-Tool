@@ -27,24 +27,59 @@ def profiles(store):
         return [public(row) for row in con.execute("SELECT id,name,status,sample IS NOT NULL AS has_sample FROM voice_profiles ORDER BY rowid DESC")]
 
 
-def voice_name(con, key):
+def voice_name(con, key, *, missing_ok=False):
     if isinstance(key, str) and key in VOICES:
         return VOICES[key]
     if isinstance(key, str) and re.fullmatch(r"profile:[0-9a-f]{32}", key):
         row = con.execute("SELECT name,status,model FROM voice_profiles WHERE id=?", (key[8:],)).fetchone()
         if row and row["status"] == "ready" and row["model"] == SPEECH_MODEL:
             return row["name"]
-    raise Problem("这个音色尚不可用，请在资产库中选择就绪的音色。", 422)
+    if not missing_ok:
+        raise Problem("这个音色尚不可用，请在资产库中选择就绪的音色。", 422)
 
 
-def lookup(store, profile_id):
+def _profile(con, profile_id):
     if not isinstance(profile_id, str) or not re.fullmatch("[0-9a-f]{32}", profile_id):
         raise Problem("请选择已保存的音色。")
-    with store.db() as con:
-        row = con.execute("SELECT * FROM voice_profiles WHERE id=?", (profile_id,)).fetchone()
+    row = con.execute("SELECT * FROM voice_profiles WHERE id=?", (profile_id,)).fetchone()
     if not row:
         raise Problem("找不到这个音色，请重新选择。", 404)
     return row
+
+
+def lookup(store, profile_id):
+    with store.db() as con:
+        return _profile(con, profile_id)
+
+
+def _name(value):
+    name = string(value, 60)
+    if not name:
+        raise Problem("请填写音色名称。")
+    return name
+
+
+def rename(store, profile_id, name):
+    name = _name(name)
+    with store.db(write=True) as con:
+        row = _profile(con, profile_id)
+        con.execute("UPDATE voice_profiles SET name=? WHERE id=?", (name, profile_id))
+        return {**public(row), "name": name}
+
+
+def remove(store, profile_id):
+    with store.db(write=True) as con:
+        _profile(con, profile_id)
+        voice = "profile:" + profile_id
+        busy = con.execute("""SELECT json_extract(p.body,'$.name') AS project FROM jobs j
+                              LEFT JOIN projects p ON p.id=j.project, json_each(j.voice_cast) role
+                              WHERE j.status IN ('running','paused','error')
+                              AND json_extract(role.value,'$.voice')=? LIMIT 1""", (voice,)).fetchone()
+        if busy:
+            project = busy["project"] or "未命名项目"
+            raise Problem(f"「{project}」的视频任务仍需这个音色的样音。请在「任务与导出」完成或关闭该任务后再删除。", 409)
+        con.execute("UPDATE image_assets SET voice='' WHERE voice=?", (voice,))
+        con.execute("DELETE FROM voice_profiles WHERE id=?", (profile_id,))
 
 
 def require_key(key):
@@ -127,9 +162,9 @@ def sample_bytes(store, upload, existing):
 
 def enroll(store, key, name, upload=None, existing=None):
     require_key(key)
-    name = string(name, 60)
-    if not name or (upload is None and not existing):
-        raise Problem("请填写音色名称，并录制或选择一段人声样本。")
+    name = _name(name)
+    if upload is None and not existing:
+        raise Problem("请录制或选择一段人声样本。")
     wav = sample_bytes(store, upload, existing)
     sample = recordings.wav_excerpt(wav, 15)
     digest = hashlib.sha256(wav).hexdigest()

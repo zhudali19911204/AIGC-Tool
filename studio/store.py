@@ -436,6 +436,11 @@ class Store:
             if brief_assets:
                 retained = project["shotAssets"] if kind == "insert_segment" else project["briefAssetIds"]
                 selected_assets(con, brief_assets, retained, max_count=None)
+            if voice_cast:
+                # Deletion and job creation must agree on who still needs the samples.
+                from .voice_profiles import voice_name
+                for role in voice_cast:
+                    voice_name(con, role["voice"])
             if line_changes:
                 for shot_id, line in line_changes.items():
                     shot_by_id(project, shot_id)["line"] = line

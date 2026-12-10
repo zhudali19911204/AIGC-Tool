@@ -173,6 +173,15 @@ def create_app(data_dir):
             profile = voice_profiles.enroll(store, agent.upload_key(), request.form.get("name"), request.files.get("file"))
         return jsonify(profile), 202 if profile["status"] == "pending" else 200
 
+    @app.patch("/api/voice-profiles/<profile_id>")
+    def rename_voice(profile_id):
+        return jsonify(voice_profiles.rename(store, profile_id, body().get("name")))
+
+    @app.delete("/api/voice-profiles/<profile_id>")
+    def delete_voice(profile_id):
+        voice_profiles.remove(store, profile_id)
+        return jsonify(ok=True)
+
     @app.post("/api/voice-profiles/<profile_id>/refresh")
     def refresh_voice(profile_id):
         return jsonify(voice_profiles.refresh(store, profile_id, agent.upload_key()))

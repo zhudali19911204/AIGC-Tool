@@ -56,6 +56,47 @@ class WanVoiceTests(unittest.TestCase):
             data["voiceLines"] = {self.shot["id"]: line}
         return self.client.post("/api/projects/" + self.pid + "/jobs", headers=self.headers, json=data)
 
+    def test_delete_releases_character_defaults_and_preserves_rendered_dubbing(self):
+        voice = self.voice("旁白", tone(330, 6))
+        other = self.voice("旁白", tone(440, 6))
+        hero, guest = self.asset("主角", voice), self.asset("客人", other)
+        path = "media/" + uid() + ".wav"
+        audio = tone(550, 2)
+        self.store.asset(path).write_bytes(audio)
+        dubbing = {"profileId": voice[8:], "voiceName": "旁白", "file": path, "text": "已录好的台词"}
+        self.store.update(self.pid, lambda p: p["shots"][0].update(assetIds=[hero["id"], guest["id"]], dubbing=dubbing))
+        url = "/api/voice-profiles/" + voice[8:]
+        self.client.patch(url, headers=self.headers, json={"name": "新版主角音色"})
+        role = {"assetId": hero["id"], "voice": voice}
+        job = self.job([role])
+        self.assertEqual(job.status_code, 201, job.json)
+        jid = job.json["id"]
+        self.assertEqual(quickfilm.read(self.root / "runs" / jid / "input.json")["voiceCast"][0]["name"], "新版主角音色")
+        for state in ("running", "paused", "error"):
+            self.store.set_job(jid, state, "")
+            self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 409)
+            self.assertEqual(self.store.read(self.pid)["shotAssets"][hero["id"]]["voice"], voice)
+        self.store.set_job(jid, "done", "")
+        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 200)
+        project = self.store.read(self.pid)
+        self.assertEqual(project["shotAssets"][hero["id"]]["voice"], "")
+        self.assertEqual(project["shotAssets"][guest["id"]]["voice"], other)
+        self.assertEqual(project["shots"][0]["dubbing"], dubbing)
+        self.assertEqual(self.store.asset(path).read_bytes(), audio)
+        with self.assertRaises(Problem):
+            self.store.add_job(self.pid, self.shot["id"], "video", "", voice_cast=[role])
+
+    def test_image_finishing_after_voice_deletion_uses_automatic_casting(self):
+        voice = self.voice("旧音色")
+        image = {"name": "新人物", "category": "character", "prompt": "微笑的人物", "voice": voice}
+        jid = self.agent.create(self.pid, "image", None, image=image)
+        self.assertEqual(self.client.delete("/api/voice-profiles/" + voice[8:], headers=self.headers).status_code, 200)
+        folder = self.root / "runs" / jid
+        (folder / "asset.png").write_bytes(png())
+        wan_tool.atomic_json(folder / "result.json", {"request_id": "test"})
+        asset = next(a for a in self.client.get("/api/assets").json if a["id"] == jid)
+        self.assertEqual((asset["name"], asset["voice"]), ("新人物", ""))
+
     def test_library_defaults_persist_and_wan_receives_each_selected_voice_and_new_lines(self):
         first_data, second_data = tone(260, 9), tone(490, 9)
         first, second = self.voice("低音", first_data), self.voice("高音", second_data)

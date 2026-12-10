@@ -40,6 +40,36 @@ class VoiceProfileTests(unittest.TestCase):
         return self.client.post("/api/projects/" + project + "/jobs", headers=self.headers, json={
             "kind": "speech", "audio": choice, "shot": sid, "revision": self.store.read(project)["revision"]})
 
+    def test_rename_delete_and_reenroll_the_same_sample(self):
+        replies = [{"output": {"voice_id": self.voice_id}}, {"output": {"status": "OK"}}]
+        with patch.object(voice_profiles, "remote", side_effect=replies):
+            profile = self.add().json
+        url = "/api/voice-profiles/" + profile["id"]
+        sample = self.client.get(url + "/sample").data
+        self.assertTrue(sample)
+        with patch.object(voice_profiles, "remote", side_effect=AssertionError):
+            self.assertEqual(self.client.delete(url).status_code, 403)
+            self.assertEqual(self.client.patch(url, json={"name": "新名"}).status_code, 403)
+            for name in ("  ", "字" * 61, None):
+                reply = self.client.patch(url, headers=self.headers, json={"name": name})
+                self.assertEqual(reply.status_code, 400)
+            renamed = {**profile, "name": "片头旁白"}
+            reply = self.client.patch(url, headers=self.headers, json={"name": "  片头旁白  "})
+            self.assertEqual(reply.json, renamed)
+            self.assertEqual(self.client.get(url + "/sample").data, sample)
+            self.assertEqual(voice_profiles.lookup(self.store, profile["id"])["voice_id"], self.voice_id)
+            self.assertEqual(create_app(self.root).test_client().get("/api/voice-profiles").json, [renamed])
+            self.assertEqual(self.add().json, renamed)
+            self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.get(url + "/sample").status_code, 404)
+            self.assertEqual(self.refresh(profile["id"]).status_code, 404)
+            self.assertEqual(self.client.patch(url, headers=self.headers, json={"name": "旧音色"}).status_code, 404)
+            self.assertEqual(create_app(self.root).test_client().get("/api/voice-profiles").json, [])
+        with patch.object(voice_profiles, "remote", side_effect=replies):
+            added = self.add().json
+        self.assertNotEqual(added["id"], profile["id"])
+        self.assertEqual(added["status"], "ready")
+
     def test_one_enrollment_reads_different_lines_across_projects_and_restart(self):
         def enroll(url, key, body, **kwargs):
             self.assertEqual((url, key, body["model"]), (voice_profiles.ENDPOINT, "sk-ordinary-fixture", "voice-enrollment"))

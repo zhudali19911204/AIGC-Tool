@@ -74,6 +74,43 @@ def main():
             wait(f"{node}?.getClientRects().length && !{node}.disabled && !{node}.dataset.busy")
             js(node + ".click()")
 
+        def check_preview_transport():
+            # A hidden WebView can suspend animation. Step a playback frame between press and release.
+            js("""window.previewClock = {original: window.requestAnimationFrame};
+                window.requestAnimationFrame = callback => {
+                    previewClock.start ??= performance.now();
+                    previewClock.frame = callback;
+                    return 0;
+                }; true""")
+
+            def click_across_frame(action, elapsed):
+                stable = js("""(([action, elapsed]) => {
+                    const button = document.querySelector('.transport [data-do='+action+']');
+                    const rect = button.getBoundingClientRect();
+                    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                    const pressed = document.elementFromPoint(x, y);
+                    previewClock.frame(previewClock.start + elapsed);
+                    if (!button.contains(pressed) || pressed !== document.elementFromPoint(x, y)) return false;
+                    pressed.dispatchEvent(new MouseEvent('click', {bubbles:true, clientX:x, clientY:y}));
+                    return true;
+                })(%s)""" % json.dumps([action, elapsed]))
+                assert stable, f"Preview progress replaced the pressed {action} target"
+
+            try:
+                click('.transport [data-do=play]')
+                wait("typeof previewClock.frame === 'function'")
+                click_across_frame("mute", 100)
+                wait("document.querySelector('#screen-video').muted")
+                click_across_frame("play", 200)
+                wait("document.querySelector('#screen-video').paused")
+                position = js("document.querySelector('#scrub').value")
+                js("previewClock.frame(previewClock.start + 500)")
+                assert float(position) > 0 and js("document.querySelector('#scrub').value") == position
+                click('.transport [data-do=mute]')
+                assert not js("document.querySelector('#screen-video').muted")
+            finally:
+                js("window.requestAnimationFrame = previewClock.original; delete window.previewClock")
+
         def drag_on_scene(start, end):
             # The hidden WebView has no hardware pointer to capture. Deliver its drag events to the map.
             js("""(([start,end])=>{
@@ -395,6 +432,7 @@ def main():
         def check():
             try:
                 wait("document.querySelectorAll('.shot-card').length === 4")
+                check_preview_transport()
                 check_inspector_scroll()
                 assert js("document.querySelectorAll('.segment-group').length") == 3
                 assert not js("!!document.querySelector('[data-do=generate-matched]')")
@@ -573,7 +611,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: segment and shot generation, advanced blocking, scene grid upload, asset selection and AI draft review, retakes, editing and insertion")
+        print("PASS: preview playback controls, segment and shot generation, advanced blocking, scene grid upload, asset selection and AI draft review, retakes, editing and insertion")
 
 
 if __name__ == "__main__":

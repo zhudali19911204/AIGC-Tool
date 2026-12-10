@@ -12,6 +12,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   let images = [], profiles = [], category = "", picker = null;
   let requestNumber = 0;
   const byId = id => images.find(a => a.id === id);
+  const voiceCharacters = id => images.filter(a => a.category === "character" && a.voice === "profile:"+id).map(a => a.name);
   const label = a => assetCategories[a.category];
   const imageTag = (a, lazy=false) => `<img src="${url(a.file)}" alt="${esc(a.name)}"${lazy?' loading="lazy"':""}>`;
 
@@ -24,14 +25,27 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if (changed && !$("#assets-view").hidden) render();
   }
 
+  function showAddedVoice(profile) {
+    requestNumber++;
+    profiles = [profile, ...profiles.filter(p => p.id !== profile.id)];
+    category = "voice";
+    $("#library-search").value = "";
+    render();
+  }
+
   function voiceCards(query){
     const state={ready:"可用",pending:"准备中",failed:"样本未通过",retry:"可重新提交"};
     return profiles.map(p=>{
-      const people=images.filter(a=>a.voice==="profile:"+p.id&&a.category==="character").map(a=>a.name);
+      const people=voiceCharacters(p.id);
       if(!(p.name+" "+people.join(" ")).toLowerCase().includes(query))return "";
-      return `<article class="voice-card"><strong>${esc(p.name)}</strong><span class="hint">音色 · ${esc(state[p.status]||p.status)}${people.length?" · "+esc(people.join("、")):""}</span>
-        ${p.hasSample?`<audio controls preload="none" aria-label="试听${esc(p.name)}" src="/api/voice-profiles/${esc(p.id)}/sample"></audio>`:""}
-        ${p.status==="pending"?button("asset-refresh-voice","刷新状态","subtle","",`data-id="${esc(p.id)}"`):""}</article>`;
+      const name=esc(p.name);
+      return `<article class="voice-card" data-voice-id="${esc(p.id)}"><strong>${name}</strong><span class="hint">音色 · ${esc(state[p.status]||p.status)}${people.length?" · "+esc(people.join("、")):""}</span>
+        ${p.hasSample?`<audio controls preload="none" aria-label="试听${name}" src="/api/voice-profiles/${esc(p.id)}/sample"></audio>`:""}
+        <div class="voice-card-actions">
+          <button type="button" class="text-btn" data-do="asset-rename-voice" aria-label="修改音色「${name}」的名称">改名</button>
+          <button type="button" class="text-btn danger" data-do="asset-ask-delete-voice" aria-label="删除音色「${name}」">删除</button>
+          ${p.status==="pending"?'<button type="button" class="text-btn" data-do="asset-refresh-voice">刷新状态</button>':""}
+        </div></article>`;
     }).join("");
   }
 
@@ -200,10 +214,44 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
   }
 
   async function handle(action, el) {
-    const id=el.dataset.id;
+    const voiceCard=el.closest(".voice-card");
+    const id=el.dataset.id||voiceCard?.dataset.voiceId;
     switch(action) {
       case "asset-filter": category=el.dataset.category;render();break;
       case "asset-refresh-voice": await api("/api/voice-profiles/"+id+"/refresh","POST",{});await refresh();break;
+      case "asset-rename-voice": {
+        const name=voiceCard.querySelector("strong").textContent;
+        modal("修改音色名称",`<form id="voice-name-form">${field("音色名称",`<input name="name" value="${esc(name)}" required maxlength="60">`)}</form>`,
+          button("close","取消","light")+`<button type="submit" class="button accent" form="voice-name-form" data-do="asset-save-voice-name" data-id="${esc(id)}">保存名称</button>`);
+        const input=$("#voice-name-form").elements.name;
+        input.focus();input.select();
+        break;
+      }
+      case "asset-save-voice-name": {
+        const form=el.form;
+        if(!form.reportValidity())break;
+        const name=form.elements.name.value.trim();
+        if(!name)throw Error("请填写音色名称。");
+        await api("/api/voice-profiles/"+id,"PATCH",{name});
+        if(el.closest("dialog[open]"))close();
+        await refresh();toast(`音色已改名为「${name}」`);break;
+      }
+      case "asset-ask-delete-voice": {
+        const name=voiceCard.querySelector("strong").textContent;
+        const people=voiceCharacters(id);
+        const defaults=people.length?`<p class="hint">人物「${esc(people.join("、"))}」的默认音色将改为「万相自动」。</p>`:"";
+        modal("删除音色",`<p class="modal-copy">从本机资产库删除音色「${esc(name)}」？</p>`+defaults,
+          button("close","取消","light")+button("asset-delete-voice","删除音色","light danger","",`data-id="${esc(id)}"`));
+        break;
+      }
+      case "asset-delete-voice": {
+        const player=$(`.voice-card[data-voice-id="${id}"] audio`);
+        try{await api("/api/voice-profiles/"+id,"DELETE");}
+        catch(error){if(error.status!==404)throw error;}
+        player?.pause();
+        if(el.closest("dialog[open]"))close();
+        await refresh();await reloadProject();toast("音色已从本机资产库删除");break;
+      }
       case "asset-upload": fields("upload");break;
       case "asset-generate": if(!project())throw Error("请先新建项目，以便保存生图任务。");fields("generate");break;
       case "asset-edit": fields("edit",byId(id));break;
@@ -280,5 +328,5 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(el.matches("#asset-form [type=file]") && el.files[0] && !$("#asset-form [name=name]").value.trim())
       $("#asset-form [name=name]").value=el.files[0].name.replace(/\.[^.]+$/,"").slice(0,120);
   });
-  return {byId,refresh,render,shotPanel,setBriefAssets,appearances,handle};
+  return {byId,refresh,render,showAddedVoice,shotPanel,setBriefAssets,appearances,handle};
 }
