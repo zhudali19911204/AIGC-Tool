@@ -1,4 +1,5 @@
 import {voiceOptions} from "./casting.js";
+import {sheetPreview} from "./scene-grid.js";
 
 export const assetCategories = {character:"人物", scene:"场景", prop:"道具"};
 const sizes = {"1024*1536":"竖幅 · 1024 × 1536", "1536*1024":"横幅 · 1536 × 1024", "1024*1024":"方形 · 1024 × 1024"};
@@ -80,7 +81,8 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     const key = `data-id="${a.id}"`;
     const download = `<a class="button light" href="${url(a.file)}?download=1" download>保存图片</a>`;
     const views=a.views?.length?`<section class="scene-gallery"><h3>已确认机位</h3><div class="scene-compare">${a.views.map(v=>`<figure><img src="${url(v.file)}" alt="${esc(v.name)}"><figcaption>${esc(v.name)}</figcaption></figure>`).join("")}</div></section>`:"";
-    modal(a.name,`<div class="asset-preview">${imageTag(a)}</div><p class="hint">${label(a)} · ${esc(a.source)}${a.archived?" · 已归档":""}${a.category==="character"?" · 默认音色："+esc(voiceLabel(a.voice)):""}</p>${a.prompt?`<p class="asset-description">${esc(a.prompt)}</p>`:""}${views}`,
+    const grid=a.grid?`<section class="scene-gallery"><h3>本场景多机位九宫格</h3>${sheetPreview(url(a.grid.file),esc)}</section>`:"";
+    modal(a.name,`<div class="asset-preview">${imageTag(a)}</div><p class="hint">${label(a)} · ${esc(a.source)}${a.archived?" · 已归档":""}${a.category==="character"?" · 默认音色："+esc(voiceLabel(a.voice)):""}</p>${a.prompt?`<p class="asset-description">${esc(a.prompt)}</p>`:""}${grid}${views}`,
       download + button("asset-edit","编辑","light","pencil",key) +
       button("asset-archive",a.archived?"恢复到资产库":"归档","light","",key) + button("asset-ask-delete","删除","light danger","",key));
   }

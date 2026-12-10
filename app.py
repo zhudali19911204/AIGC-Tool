@@ -38,7 +38,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from studio import autocut, continuity, export, history, quickfilm, segments, shot_optimization, staging, video_library, voice_profiles, wan_cast
+from studio import autocut, continuity, export, history, quickfilm, scene_grid, segments, shot_optimization, staging, video_library, voice_profiles, wan_cast
 from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
 from studio.agent import Agent
 from studio.chat import transcript
@@ -80,8 +80,7 @@ def create_app(data_dir):
 
     @app.errorhandler(Problem)
     def app_error(error):
-        details = {"stageShot":error.shot} if isinstance(error, staging.CoverageGap) else {}
-        return jsonify(error=str(error), **details), error.status
+        return jsonify(error=str(error)), error.status
 
     @app.errorhandler(HTTPException)
     def http_error(error):
@@ -240,7 +239,7 @@ def create_app(data_dir):
         with store.db(write=True) as con:
             asset = library_record(con, aid)
             fields = asset_fields({**asset, **data})
-            if asset.get("views") and fields["category"] != "scene":
+            if (asset.get("views") or asset.get("grid")) and fields["category"] != "scene":
                 raise Problem("含有机位图的资产需要保留场景类别。", 409)
             if "archived" in data and not isinstance(data["archived"], bool):
                 raise Problem("归档状态无效。")
@@ -275,7 +274,7 @@ def create_app(data_dir):
                 store.asset(asset["file"]).unlink(missing_ok=True)
             except OSError as exc:
                 raise Problem("图片文件正被占用或无法删除，请稍后再试。", 409) from exc
-        if asset.get("views"):
+        if asset.get("views") or asset.get("grid"):
             with store.db(write=True) as con:
                 store.remove_unused_scene_views(con)
         return jsonify(ok=True)
@@ -383,6 +382,21 @@ def create_app(data_dir):
             dest.unlink(missing_ok=True)
             raise
 
+    @app.put("/api/projects/<pid>/shots/<sid>/scene-grid")
+    def save_scene_grid(pid, sid):
+        revision = request.form.get("revision", type=int)
+        if revision is None:
+            raise Problem("请按当前镜头重新打开九宫格。", 409)
+        result = scene_grid.replace(store, pid, sid, request.form.get("scene"), request.form.get("grid"),
+                                    revision, request.form.get("mode"), [f.stream for f in request.files.getlist("images")],
+                                    request.form.getlist("assetIds"))
+        return jsonify(result)
+
+    @app.put("/api/projects/<pid>/shots/<sid>/scene-angle")
+    def select_scene_angle(pid, sid):
+        data = body()
+        return jsonify(store.update(pid, lambda p: scene_grid.select(p, sid, data), data.get("revision")))
+
     @app.delete("/api/projects/<pid>/shots")
     @app.delete("/api/projects/<pid>/shots/<sid>")
     def delete_shots(pid, sid=None):
@@ -470,17 +484,18 @@ def create_app(data_dir):
         d = body()
         jid = agent.create(pid, d.get("kind"), d.get("shot"), d.get("image"), d.get("revision"),
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
-                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"), d.get("sceneView"),
-                           check_camera=d.get("checkCamera", False))
+                           d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"),
+                           d.get("sceneGrid") if d.get("kind") == "scene_grid" else d.get("sceneView"),
+                           grid_versions=d.get("gridVersions"))
         job = store.job(jid)
         return jsonify(id=jid, kind=job["kind"], shot=job["shot"]), 201
 
     @app.get("/api/jobs/<jid>/scene-preview")
     def scene_preview(jid):
         job = store.job(jid)
-        if job["kind"] != "scene_view" or job["status"] not in ("ready", "done"):
+        if job["kind"] not in ("scene_view","scene_grid") or job["status"] not in ("ready", "done"):
             raise Problem("机位图尚未就绪。", 404)
-        path = (store.root / "runs" / jid / "asset.png") if job["status"] == "ready" else store.asset("media/" + jid + ".png")
+        path = store.root/"runs"/jid/"asset.png" if job["kind"] == "scene_grid" or job["status"] == "ready" else store.asset("media/"+jid+".png")
         if not path.is_file():
             raise Problem("找不到这张机位图。", 404)
         return send_file(path, mimetype="image/png")

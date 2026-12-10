@@ -15,7 +15,6 @@ from app import create_app
 from studio import export, wan_tool
 from studio.assets import add_asset
 from studio.store import new_shot, uid
-from test_staging import finish_camera_check
 from werkzeug.serving import WSGIRequestHandler, make_server
 import webview
 
@@ -74,6 +73,20 @@ def main():
             node = f"document.querySelector({json.dumps(selector)})"
             wait(f"{node}?.getClientRects().length && !{node}.disabled && !{node}.dataset.busy")
             js(node + ".click()")
+
+        def drag_on_scene(start, end):
+            # The hidden WebView has no hardware pointer to capture. Deliver its drag events to the map.
+            js("""(([start,end])=>{
+                const map=document.querySelector('.blocking-map'),r=map.querySelector('img').getBoundingClientRect();
+                map.setPointerCapture=()=>{};
+                try {
+                    for(const [type,[x,y]] of [['pointerdown',start],['pointermove',end],['pointerup',end],['lostpointercapture',end]]){
+                        map.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:1,button:0,clientX:r.left+x*r.width,clientY:r.top+y*r.height}));
+                        const next=map.querySelector('img').getBoundingClientRect();
+                        if(Math.abs(r.left-next.left)>1||Math.abs(r.top-next.top)>1)throw Error('Scene image moved while positioning a character');
+                    }
+                } finally {delete map.setPointerCapture}
+            })(%s)""" % json.dumps([start,end]))
 
         def check_inspector_scroll():
             layout = js("""(() => {
@@ -250,11 +263,10 @@ def main():
             click('[data-do=generate-shot]')
             wait("document.querySelector('dialog[open] [data-do=launch]')?.dataset.kind==='video'")
             assert "加速回填为 1 秒" in js("document.querySelector('dialog .modal-copy').textContent")
-            assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
+            assert js("document.querySelector('dialog [name=checkCamera]')===null")
             assert js("document.querySelectorAll('#shot-frame-options input:checked').length")==0
             assert js("Array.from(document.querySelectorAll('dialog .prompt-refs img'),i=>i.alt)")==["人物 · 大力","人物 · 女主柳如烟","场景 · 公司停车场"]
             js("document.querySelector('#shot-notes').value='保持低机位，动作放轻。'")
-            click('dialog [name=checkCamera]')
             click('#shot-frame-options [data-side=previous]')
             click('#shot-frame-options [data-side=next]')
             wait("Array.from(document.querySelectorAll('#shot-frame-options img'),im=>im.naturalWidth>0).every(Boolean)")
@@ -265,16 +277,8 @@ def main():
             wait("!!document.querySelector('dialog[open] .modal-error')?.textContent")
             assert not js("document.querySelector('#shot-frame-options [data-side=next]').checked")
             assert js("document.querySelector('#shot-notes').value")=="保持低机位，动作放轻。"
-            assert js("document.querySelector('dialog [name=checkCamera]').checked")
+            assert js("document.querySelector('dialog [name=checkCamera]')===null")
             click('#shot-frame-options [data-side=next]')
-            click('dialog [data-do=launch]')
-            wait("!document.querySelector('#chat-view').hidden")
-            check = next(j for j in store.jobs(pid) if j["kind"]=="scene_check")
-            finish_camera_check(agent, check["id"])
-            click(f'#chat-result [data-do=stage-continue][data-id="{check["id"]}"]')
-            wait("document.querySelector('dialog[open] #shot-notes')?.value==='保持低机位，动作放轻。'")
-            assert js("document.querySelector('dialog [name=checkCamera]').checked")
-            assert js("document.querySelector('#shot-frame-options [data-side=next]').checked")
             click('dialog [data-do=launch]')
             wait("!document.querySelector('#chat-view').hidden")
             jobs = [j for j in store.jobs(pid) if j["kind"]=="video"]
@@ -283,73 +287,110 @@ def main():
             spec=json.loads((folder/"input.json").read_text("utf8"))
             assert set(spec["frameNeighbors"])=={"next"} and spec["frameNeighbors"]["next"]["take"]==later["id"]
             assert spec["shotNotes"]=="保持低机位，动作放轻。" and spec["timelineDuration"]==1
-            assert len(wan_tool.payload(folder,spec)["input"]["media"])==4
+            assert len(spec["blockingGuides"])==1
+            wan_tool.atomic_json(folder/"blocking-prompt.json",dict(contextId=spec["contextId"], shots=[
+                {"id":middle["id"],"prompt":"大力、女主柳如烟从标记的位置起步，保持低机位。"}]))
+            assert len(wan_tool.payload(folder,spec)["input"]["media"])==5
 
-        def check_missing_angle():
+        def check_scene_grid():
             click('#nav [data-page=board]')
             click(f'.shot-card[data-id="{middle["id"]}"]')
             click('[data-do=tab][data-tab=advanced]')
-            click('[data-do=stage-check]')
-            wait("!document.querySelector('#chat-view').hidden")
-            job=store.jobs(pid)[0]
-            assert job["kind"]=="scene_check"
-            def missing(result):
-                row=next(row for row in result["rows"] if row["shot"]==middle["id"])
-                row.update(views=[],missing=["库外反打"],reason="门后侧的结构在原图中不可见。",
-                           alternative={"camera":"从门内轻推","visual":"小林从门内招手","prompt":"镜头由远及近，始终面向门口。"})
-            finish_camera_check(agent,job["id"],missing)
-            checks_before = [j["id"] for j in store.jobs(pid) if j["kind"]=="scene_check"]
-            click(f'#chat-result [data-do=stage-continue][data-check-camera=false][data-id="{job["id"]}"]')
-            wait("document.querySelector('dialog[open] #shot-notes')?.value==='保持低机位，动作放轻。'")
-            assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
-            assert js("document.querySelector('#shot-frame-options [data-side=next]').checked")
-            click('dialog [name=checkCamera]')
-            click('dialog [data-do=launch]')
-            wait("!!document.querySelector('dialog[open] .modal-error [data-do=stage-goto]')")
-            click('dialog [name=checkCamera]')
-            assert js("document.querySelector('dialog .modal-error').textContent")==""
-            click('dialog [data-do=launch]')
-            wait("!document.querySelector('#chat-view').hidden")
-            direct=store.jobs(pid)[0]
-            assert direct["kind"]=="video" and direct["shot"]==middle["id"]
-            data=json.loads((store.root/"runs"/direct["id"]/"input.json").read_text("utf8"))
-            assert data["checkCamera"] is False and data["shotNotes"]=="保持低机位，动作放轻。"
-            assert [j["id"] for j in store.jobs(pid) if j["kind"]=="scene_check"]==checks_before
-            click('#nav [data-page=jobs]')
-            click(f'[data-job="{job["id"]}"] [data-do=stage-report]')
-            wait("document.querySelector('.stage-gap')?.textContent.includes('库外反打')")
-            click('[data-do=stage-camera]')
-            wait("document.querySelector('#stage-camera-form [name=camera]')?.value==='从门内轻推'")
+            assert js("document.querySelector('[data-do=stage-check]')===null")
+            click('[data-do=stage-grid-edit]')
+            wait("document.querySelector('#scene-grid-form [data-grid-source=upload]')?.getAttribute('aria-pressed')==='true'")
+            assert js("document.querySelector('[data-do=stage-save-grid]').disabled")
+            js("""(() => {
+                const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
+                canvas.width=180; canvas.height=90;
+                for(let i=0;i<9;i++){ctx.fillStyle='hsl('+i*40+' 70% 50%)';ctx.fillRect((i%3)*60,Math.floor(i/3)*30,60,30)}
+                canvas.toBlob(blob=>{
+                    const photos=document.querySelector('#scene-grid-form [name=photos]');
+                    const dt=new DataTransfer();dt.items.add(new File([blob],'九机位.png',{type:'image/png'}));
+                    photos.files=dt.files;photos.dispatchEvent(new Event('change'));
+                });
+            })()""")
+            wait("document.querySelector('dialog .grid-sheet img')?.naturalWidth===180")
+            click('[data-do=stage-save-grid]')
+            wait("!document.querySelector('dialog').open && document.querySelectorAll('#inspector [data-do=stage-angle][data-cell]').length===9")
+            cells="#inspector [data-do=stage-angle][data-cell]"
+            click(cells+":nth-child(5)")
+            wait("document.querySelector('#inspector .grid-cell:nth-child(5)')?.getAttribute('aria-pressed')==='true'")
+            assert js("getComputedStyle(document.querySelector('#inspector .scene-grid-cells')).gridTemplateColumns.split(' ').length") == 3
+            click('.stage-scene img')
+            wait("document.querySelector('.blocking-map img')?.naturalWidth>0")
+            assert js("document.querySelector('.blocking-map img').src===document.querySelector('.stage-scene img').src")
+            assert js("document.querySelectorAll('.blocking-map .blocking-pin[data-point=start]').length")==2
             click('dialog [data-do=close]')
-            click('.stage-gap [data-do=stage-view]')
-            wait("document.querySelector('#scene-view-editor [name=angle]')?.value==='库外反打'")
-            js("document.querySelector('#scene-view-editor [name=notes]').value='保留门外黄线'")
-            click('dialog [data-do=stage-submit-view]')
+            click('[data-do=generate-shot]')
+            wait("Array.from(document.querySelectorAll('dialog[open] .prompt-refs img'),i=>i.alt).some(n=>n.includes('九宫格 5 号'))")
+            click('dialog [data-do=close]')
+            scene=next(a for a in store.read(pid)["shotAssets"].values() if a["category"]=="scene")
+            click('[data-do=stage-grid-edit]')
+            click('[data-grid-source=library]')
+            click(f'button[data-pick="{scene["id"]}"]')
+            wait("document.querySelectorAll('dialog .grid-sheet b').length===9")
+            click('[data-do=stage-save-grid]')
+            wait("!document.querySelector('dialog').open && !document.querySelector('#inspector .grid-cell[aria-pressed=true]')")
+            shared=store.read(pid)["shotAssets"][scene["id"]]["grid"]
+            assert shared["file"]==scene["file"]
+            click('[data-do=stage-grid-edit]')
+            click('[data-grid-source=library]')
+            js("const layout=document.querySelector('#scene-grid-form [name=layout]');layout.value='photos';layout.dispatchEvent(new Event('change'))")
+            ids = js("Array.from(document.querySelectorAll('dialog [data-pick]')).slice(0,9).map(b=>b.dataset.pick)")
+            assert len(ids)==9
+            for aid in ids:
+                click(f'button[data-pick="{aid}"]')
+            order = js("Array.from(document.querySelectorAll('[data-order] img'),i=>i.alt)")
+            click('[data-swap="0"]')
+            click('[data-swap="8"]')
+            assert js("document.querySelector('[data-order] img').alt")==order[-1]
+            click('[data-do=stage-save-grid]')
+            wait("!document.querySelector('dialog').open")
+            shared=store.read(pid)["shotAssets"][scene["id"]]["grid"]
+            assert shared["file"]!=scene["file"]
+            click('[data-do=stage-grid-edit]')
+            click('[data-grid-source=ai]')
+            js("document.querySelector('#scene-grid-form [name=notes]').value='保留入口右侧的黄线'")
+            click('[data-do=stage-save-grid]')
             wait("!document.querySelector('#chat-view').hidden")
             job=store.jobs(pid)[0]
-            assert job["kind"]=="scene_view"
+            assert job["kind"]=="scene_grid"
             folder=store.root/"runs"/job["id"]
-            Image.new("RGB",(96,72),"silver").save(folder/"asset.png")
+            spec=json.loads((folder/"input.json").read_text("utf8"))
+            assert "入口右侧的黄线" in spec["prompt"] and spec["grid"]==shared["id"]
+            Image.new("RGB",(270,180),"silver").save(folder/"asset.png")
             wan_tool.atomic_json(folder/"result.json",{"model":"qwen-image-3.0-pro"})
             click(f'#chat-result [data-do=review][data-id="{job["id"]}"]')
-            wait("document.querySelectorAll('dialog[open] .scene-compare img').length===2 && Array.from(document.querySelectorAll('dialog .scene-compare img'),i=>i.naturalWidth>0).every(Boolean)")
-            click('dialog [data-do=stage-revise]')
-            wait("document.querySelector('#scene-view-editor [name=notes]')?.value==='保留门外黄线'")
+            wait("document.querySelector('dialog[open] .grid-sheet img')?.naturalWidth===270")
+            assert js("document.querySelectorAll('dialog .grid-sheet b').length")==9
+            assert store.read(pid)["shotAssets"][scene["id"]]["grid"]["id"]==shared["id"]
+            click('dialog [data-do=adopt][data-grid-adopt]')
+            wait("!document.querySelector('dialog').open && document.querySelector('#inspector [data-tab=advanced]')?.getAttribute('aria-pressed')==='true'")
+            assert store.read(pid)["shotAssets"][scene["id"]]["grid"]["id"]!=shared["id"]
+            assert all(j["kind"]!="scene_check" for j in store.jobs(pid))
+            click('[data-do=stage-grid-remove]')
             click('dialog [data-do=close]')
-            click('#nav [data-page=jobs]')
-            click(f'[data-job="{job["id"]}"] [data-do=review]')
-            click('dialog [data-do=adopt]')
-            wait("document.querySelector('#inspector [data-tab=advanced]')?.getAttribute('aria-pressed')==='true' && document.querySelectorAll('[data-stage-angle] option').length===2")
-            assert "待检查" in js("document.querySelector('.stage-statuses').textContent")
-            click('[data-do=stage-check]')
-            wait("!document.querySelector('#chat-view').hidden")
-            review=store.jobs(pid)[0]
-            assert review["kind"]=="scene_check"
-            meta=json.loads((store.root/"runs"/review["id"]/"input.json").read_text("utf8"))
-            assert len(meta["catalog"])==2 and meta["intent"]["notes"]=="保持低机位，动作放轻。"
-            finish_camera_check(agent,review["id"],lambda d:d["rows"][0].update(views=[job["id"]]))
-            click(f'#chat-result [data-do=stage-report][data-id="{review["id"]}"]')
-            wait("document.querySelector('.stage-section p') && document.querySelector('#inspector').textContent.includes('拍摄参考 · 库外反打')")
+            assert js("document.querySelectorAll('#inspector .grid-cell').length")==9
+            click('[data-do=stage-grid-remove]')
+            click('dialog [data-do=stage-confirm-remove]')
+            wait("!document.querySelector('dialog').open && document.querySelectorAll('#inspector .grid-cell').length===0")
+            assert "grid" not in store.read(pid)["shotAssets"][scene["id"]]
+            person=next(a for a in store.read(pid)["shotAssets"].values() if a["category"]=="character")
+            store.update(pid,lambda p:next(s for s in p["shots"] if s["id"]==before["id"]).update(
+                reference=scene["file"],assetIds=[person["id"]]))
+            click(f'#projects [data-do=project][data-id="{pid}"]')
+            click(f'.shot-card[data-id="{before["id"]}"]')
+            click('[data-do=tab][data-tab=advanced]')
+            click('[data-do=stage-mark]')
+            wait("document.querySelector('.blocking-map img')?.naturalWidth>0")
+            assert js("document.querySelector('#blocking-editor [name=scope]').value")== "shot"
+            assert js("document.querySelector('.blocking-map img').src").endswith(scene["file"])
+            drag_on_scene((.30,.64),(.33,.61))
+            click('dialog [data-do=stage-save-marks]')
+            wait("!document.querySelector('dialog').open")
+            assert abs(store.read(pid)["stageState"][before["id"]]["marks"][0]["x"]-.33)<.01
+
 
         def check():
             try:
@@ -361,32 +402,43 @@ def main():
                 wait("document.querySelector('[data-do=generate-matched]')?.disabled")
                 click(f'.shot-card[data-id="{middle["id"]}"]')
                 click('[data-do=tab][data-tab=advanced]')
-                click('[data-do=stage-mark]')
+                assert js("document.querySelector('#inspector [data-stage-angle],#inspector [data-do=stage-view]')===null")
+                click('.stage-scene img')
                 wait("document.querySelector('.blocking-map img')?.naturalWidth>0")
+                assert js("document.querySelector('.blocking-map img').src===document.querySelector('.stage-scene img').src")
+                assert js("!document.querySelector('.blocking-options').open && document.querySelector('#blocking-editor [name=facing]').value===''")
+                drag_on_scene((.24,.55),(.39,.73))
+                click('.blocking-options summary')
                 js("""(() => {
-                    const map=document.querySelector('.blocking-map');
-                    map.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
                     const anchor=document.querySelector('#blocking-editor [name=anchor]');
                     anchor.value='车场黄线内侧';anchor.dispatchEvent(new Event('input',{bubbles:true}));
+                    const cast=document.querySelector('#blocking-editor [name=character]');
+                    cast.selectedIndex=1;cast.dispatchEvent(new Event('change'));
                 })()""")
+                drag_on_scene((.72,.61),(.72,.61))
                 click('dialog [data-do=stage-save-marks]')
-                wait("document.querySelector('#inspector').textContent.includes('大力 · 原始机位')")
-                assert store.read(pid)["stageState"][middle["id"]]["marks"][0]["anchor"]=="车场黄线内侧"
+                wait("document.querySelector('#inspector').textContent.includes('已标记 · 大力、女主柳如烟')")
+                marks=store.read(pid)["stageState"][middle["id"]]["marks"]
+                assert marks[0]["anchor"]=="车场黄线内侧" and marks[0]["facing"]==""
+                assert abs(marks[0]["x"]-.39)<.01 and abs(marks[0]["y"]-.73)<.01
+                assert abs(marks[1]["x"]-.72)<.01 and abs(marks[1]["y"]-.61)<.01
                 click('[data-do=tab][data-tab=shot]')
                 click('[data-do=generate]')
                 captions = "Array.from(document.querySelectorAll('dialog[open] .prompt-refs img'),img=>img.alt)"
                 wait("document.querySelectorAll('dialog[open] .prompt-refs img').length===3")
                 assert js("document.querySelectorAll('dialog .segment-plan li').length") == 2
                 assert js("document.querySelector('dialog [data-do=launch]').dataset.kind") == "segment"
-                assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
+                assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 assert "生成" in js("document.querySelector('dialog [data-do=launch]').textContent")
                 names = ["人物 · 大力", "人物 · 女主柳如烟", "场景 · 公司停车场"]
                 assert js(captions) == names
+                click('dialog .blocking-preview summary')
+                assert js("Array.from(document.querySelectorAll('dialog .blocking-preview .blocking-pin[data-point=start] span'),el=>el.textContent)").count("大力")==1
                 click('dialog [data-do=close]')
                 click('[data-do=generate-matched]')
                 wait("document.querySelector('dialog[open] [data-do=launch]')?.disabled === false")
                 assert js("document.querySelector('#dialog h2').textContent") == "接前后片段首尾帧"
-                assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
+                assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 assert js(captions) == names
                 assert js("document.querySelector('.match-frames figcaption').textContent.includes('起始动作参考')")
                 colors = js("""Array.from(document.querySelectorAll('.match-frames img'),img=>{
@@ -394,20 +446,11 @@ def main():
                     ctx.drawImage(img,0,0,1,1); return Array.from(ctx.getImageData(0,0,1,1).data).slice(0,3);
                 })""")
                 assert len(colors) == 2 and max(colors[0]) == colors[0][2] and max(colors[1]) == colors[1][0], colors
-                click('dialog [name=checkCamera]')
                 store.update(pid, lambda p:p["shots"][-1].update(selected=later["id"]))
                 click('dialog [data-do=launch]')
                 wait("document.querySelectorAll('.match-frames figcaption')[1]?.textContent.includes('V2')")
-                assert js("document.querySelector('dialog [name=checkCamera]').checked")
+                assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 assert not store.jobs(pid)
-                click('dialog [data-do=launch]')
-                wait("!document.querySelector('#chat-view').hidden")
-                camera_job = store.jobs(pid)[0]
-                assert camera_job["kind"] == "scene_check"
-                finish_camera_check(agent, camera_job["id"])
-                click(f'#chat-result [data-do=stage-continue][data-id="{camera_job["id"]}"]')
-                wait("document.querySelector('dialog[open] [data-do=launch]')?.disabled === false")
-                assert js("document.querySelector('dialog [name=checkCamera]').checked")
                 click('dialog [data-do=launch]')
                 wait("!document.querySelector('#chat-view').hidden")
                 jobs = [j for j in store.jobs(pid) if j["kind"]=="segment"]
@@ -416,18 +459,21 @@ def main():
                 data = json.loads((folder / "input.json").read_text("utf-8"))
                 assert data["duration"] == 4 and len(data["plannedShots"]) == 2
                 assert data["matchFrames"] and data["frameNeighbors"]["next"]["take"] == later["id"]
-                assert [m["type"] for m in wan_tool.payload(folder, data)["input"]["media"]] == ["reference_image"] * 5
+                wan_tool.atomic_json(folder/"blocking-prompt.json",dict(contextId=data["contextId"], shots=[
+                    {"id":r["id"],"prompt":"、".join(r["characters"])+"从站位开始行动。"} for r in data["blockingTimeline"] if r["guides"]]))
+                assert len(data["blockingGuides"])==1
+                assert [m["type"] for m in wan_tool.payload(folder, data)["input"]["media"]] == ["reference_image"] * 6
                 store.update(pid, lambda p:p["shots"][-1].update(selected=None))
                 click(f'#projects [data-do=project][data-id="{pid}"]')
                 click(f'.shot-card[data-id="{middle["id"]}"]')
                 click('[data-do=generate-matched]')
                 wait("document.querySelector('dialog[open] [data-do=launch]')?.disabled === false")
                 assert js("document.querySelector('#dialog h2').textContent") == "接上一片段尾帧"
-                assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
+                assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 assert js("document.querySelectorAll('.match-frames img').length") == 1
                 assert js(captions) == names
                 click('dialog [data-do=close]')
-                assert len(store.jobs(pid)) == 2
+                assert len(store.jobs(pid)) == 1
                 check_optimization()
                 export.command([export.ffmpeg(), "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
                                 "color=c=red:s=96x64:r=12:d=4", "-c:v", "libx264", str(folder/"video.mp4")])
@@ -504,15 +550,15 @@ def main():
                 click('[data-do=generate]')
                 wait("document.querySelectorAll('dialog[open] .prompt-refs img').length===12")
                 assert "仅发起一次万相生成" in js("document.querySelector('dialog .modal-copy').textContent")
-                assert js("document.querySelector('dialog [name=checkCamera]').checked") is False
+                assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 click('dialog [data-do=launch]')
                 wait("!document.querySelector('#chat-view').hidden")
                 direct=store.jobs(pid)[0]
                 assert direct["kind"]=="segment"
                 data=json.loads((store.root/"runs"/direct["id"]/"input.json").read_text("utf8"))
-                assert data["checkCamera"] is False and len(data["refs"])==12
+                assert "checkCamera" not in data and len(data["refs"])==12
                 check_single_shot()
-                check_missing_angle()
+                check_scene_grid()
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
@@ -527,7 +573,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: segment and shot generation, advanced blocking, optional camera checks, scene view review, retakes, editing and insertion")
+        print("PASS: segment and shot generation, advanced blocking, scene grid upload, asset selection and AI draft review, retakes, editing and insertion")
 
 
 if __name__ == "__main__":

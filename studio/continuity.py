@@ -96,17 +96,27 @@ def reference_selection(project, shot):
     extra = staging.references(project, shot)
     if extra:
         result["viewRefs"] = [file for file, _ in extra]
+    grids = staging.grid_snapshot(project, [shot])
+    if grids:
+        result["sceneGrids"] = grids
     return result
 
 
 def shot_signature(history, project, shot, next_head):
-    if not next_head and not shot.get("assetIds") and not shot.get("reference"):
+    from . import staging
+    grids = staging.grid_snapshot(project, [shot])
+    if not next_head and not shot.get("assetIds") and not shot.get("reference") and not grids:
         return signature(history)
     intent = {k: shot.get(k) for k in ("title", "visual", "camera", "line", "duration", "reference", "assetIds")}
     context = {"nextHead": next_head, "shot": intent, "ratio": project["ratio"],
                "quality": project["quality"], "style": project["style"]}
     if shot.get("assetIds"):
         context["assets"] = reference_selection(project, shot)["assets"]
+    marks = project.get("stageState", {}).get(shot["id"], {}).get("marks")
+    if marks:
+        context["blocking"] = marks
+    if grids:
+        context["sceneGrids"] = grids
     return signature([*history, context])
 
 

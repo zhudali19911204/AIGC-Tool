@@ -62,7 +62,11 @@ def shot_references(project, shot):
     assets = shot_assets(project, shot)
     if len(assets) != len(shot.get("assetIds", [])):
         raise Problem("有一张分镜资产图已不可用，请在镜头详情重新选择。", 409)
-    refs = [(shot["reference"], "本镜外观")] if shot["reference"] else []
+    refs = []
+    if shot["reference"]:
+        marks = project.get("stageState", {}).get(shot["id"], {}).get("marks", [])
+        label = f"{shot['title']} · 站位原图" if any(m["scene"] == shot["reference"] for m in marks) else "本镜外观"
+        refs.append((shot["reference"], label))
     refs.extend((a["file"], f"{CATEGORIES[a['category']]}「{a['name']}」") for a in assets)
     refs.extend(staging.references(project, shot))
     return refs
@@ -138,6 +142,8 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         fields = ("assets", "target")
     elif data.get("kind") == "scene_check":
         fields = ("script", "catalog", "checkShots")
+    elif data.get("blockingTimeline"):
+        fields = ("duration", "segmentNumber") if data.get("kind") == "segment" else ("duration",)
     elif data.get("kind") == "segment":
         fields = ("segmentNumber", "duration", "plannedShots")
     elif data.get("kind") == "insert_segment":
@@ -152,7 +158,7 @@ def prompt_attachments(folder, can_send_images, manifest=None):
     if "shot" in context and data.get("promptCharacters"):
         context["shot"]["characterNames"] = list(data["promptCharacters"].values())
     sheets = []
-    if len(names) > INLINE_IMAGES:
+    if len(names) > INLINE_IMAGES or data.get("assetSheets"):
         sheets = reference_sheet_groups(data)
         if sheets != data.get("assetSheets") or (planning and [a["number"] for a in data["assets"]] != list(range(1, len(names)+1))):
             raise Problem("参考图表与所选素材清单不一致，请重新创建任务。", 409)
@@ -196,10 +202,10 @@ def prompt_attachments(folder, can_send_images, manifest=None):
         context["frameLayout"] = "画面表之后，依次附上清单中已有的 previous（前镜尾帧）和 next（后镜首帧）。"
         if data.get("matchFrames") and names:
             context["frameLayout"] += " 万相同步使用本镜全部参考图和这些衔接画面。按资产名称写明人物、地点及使用的道具，由工作台按最终提交顺序补充图号。"
-    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript", "shotNotes", "timelineDuration", "sceneDirection"):
-        if key in data:
+    for key in ("contextId", "part", "plannedShots", "segmentDurations", "segments", "sourceScript", "shotNotes", "timelineDuration", "sceneDirection", "blockingGuides", "blockingTimeline"):
+        if key in data and not (key == "plannedShots" and data.get("blockingTimeline")):
             context[key] = data[key]
-    if data.get("kind") == "segment":
+    if data.get("kind") == "segment" and not data.get("blockingTimeline"):
         context["plannedShots"] = [{k:v for k,v in row.items() if k != "baseDubbing"} for row in data["plannedShots"]]
     parts = [{"type": "resource", "resource": {"uri": manifest.as_uri(), "mimeType": "text/plain",
               "text": json.dumps(context, ensure_ascii=False)}}]

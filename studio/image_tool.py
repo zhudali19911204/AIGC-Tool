@@ -22,10 +22,10 @@ def payload(request, folder=None):
     if request.get("style"):
         prompt += "\n视觉风格：" + request["style"]
     content = []
-    if request.get("kind") == "scene_view":
+    if request.get("kind") in ("scene_view","scene_grid"):
         from .vision import image_block
         refs = request.get("refs", [])
-        if folder is None or not 1 <= len(refs) <= 2:
+        if folder is None or not 1 <= len(refs) <= 3:
             raise ValueError("补充机位需要原场景图。")
         for i, file in enumerate(refs, 1):
             if file not in (f"ref-{i}.jpg", f"ref-{i}.png"):

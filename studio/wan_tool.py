@@ -75,6 +75,15 @@ def redact_urls(message):
     return re.sub(r"""(?:https?|oss)://[^\s"'<>]+""", "[素材地址]", message)
 
 
+def remove_named_image_tags(text, names):
+    """A named subject can retain an obsolete [图N] tag from an earlier asset order."""
+    aliases = {alias for name in names for alias in (name, *name.split()[-1:]) if alias}
+    if not aliases:
+        return text
+    pattern = "|".join(re.escape(n) for n in sorted(aliases, key=len, reverse=True))
+    return re.sub(r"(" + pattern + r")\s*[\[【［]\s*(?:参考图|图)\s*\d+\s*[\]】］]", r"\1", text)
+
+
 def prompt_name_issue(prompt, characters, asset_ids=None, label="本镜"):
     """Check the generated prose before reference labels or voice instructions are appended."""
     if not characters:
@@ -195,7 +204,7 @@ def matched_images(folder, request):
     if not refs and not request.get("voiceCast") and neighbors.get("previous"):
         return [image_media(folder, [name], kind) for name, kind, _, _ in anchors], ""
     slots = 10 - len(anchors)
-    packed = len(refs) > 10
+    packed = bool(request.get("assetSheets")) or len(refs) > 10
     if packed:
         media, guide = sheet_images(folder, request, slots)
     else:
@@ -217,18 +226,54 @@ def matched_images(folder, request):
     return media, "".join(guide)
 
 
-def payload(folder, request, links=None):
-    src = {"prompt": request["prompt"]}
-    if request.get("sceneDirection"):
+def blocking_prompt(folder, request):
+    path = folder / "blocking-prompt.json"
+    if not path.is_file():
+        raise ValueError("请先按本次站位图写入 blocking-prompt.json，再执行生成命令。")
+    draft = json.loads(path.read_text("utf-8-sig"))
+    timeline = request["blockingTimeline"]
+    marked = [row for row in timeline if row["guides"]]
+    rows = draft.get("shots") if isinstance(draft, dict) else None
+    if (not isinstance(rows, list) or draft.get("contextId") != request["contextId"] or len(rows) != len(marked)
+            or any(not isinstance(item, dict) or item.get("id") != row["id"] for item, row in zip(rows, marked))):
+        raise ValueError("站位拍摄稿须按本次 contextId 和镜头顺序逐一覆盖已标记分镜。")
+    revised = {}
+    for item, row in zip(rows, marked):
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"请根据站位图补写「{row['title']}」的拍摄提示词。")
+        issue = prompt_name_issue(prompt, {name:name for name in row["characters"]}, label=row["title"])
+        if issue:
+            raise ValueError(issue)
+        names = [name for n in row["images"] for name in re.findall("「([^」]+)」", request["referenceLabels"][n-1])]
+        revised[row["id"]] = remove_named_image_tags(prompt.strip(), names)
+    lines = ["人物从各镜对应站位图的脚下圆点开始表演。原机位保留纵深和左右关系，换机位按地标还原同一空间位置。"
+             "只拍摄真实场景和人物，画面中省略站位编号、圆点与引线。", request["sceneDirection"], request.get("style", "")]
+    for i, row in enumerate(timeline, 1):
+        text = revised.get(row["id"]) or "。".join(dict.fromkeys(filter(None,(row["visual"],row["camera"],row["prompt"]))))
+        bindings = "。".join(f"图{n}为{request['referenceLabels'][n-1]}" for n in row["images"]+row["guides"])
+        lines.append(f"第{i}镜 [{row['start']}–{row['start']+row['duration']}秒] {row['title']}。{bindings}。{text}")
+        if row["line"]:
+            lines.append("台词或旁白：" + row["line"])
+    edge = draft.get("continuity")
+    if isinstance(edge, str) and edge.strip():
+        lines.append("按站位衔接首尾动作：" + edge.strip())
+    return "\n".join(filter(None, lines)), revised
+
+
+def payload(folder, request, links=None, *, layout=None):
+    if request.get("blockingTimeline"):
+        layout = layout or blocking_prompt(folder, request)
+    src = {"prompt": layout[0] if layout else request["prompt"]}
+    if request.get("sceneDirection") and not layout:
         camera = request.get("shot", {}).get("camera")
         if camera and camera not in src["prompt"]:
             src["prompt"] += "\n本镜运镜：" + camera
-        # Existing runs with sceneDirection were prepared after a successful camera check.
-        if request.get("checkCamera", True):
+        if request.get("checkCamera") is True:  # Older prepared runs with an explicit coverage check.
             src["prompt"] += "\n摄影机的全程运动限于以下机位图已覆盖的空间，在已确认的视野内完成衔接动作。"
         src["prompt"] += "\n参照场景图与人物站位，切换视角时保持人物与地标的空间关系。\n" + request["sceneDirection"]
     if request.get("kind") == "video":
-        if request.get("shotNotes"):
+        if request.get("shotNotes") and not layout:
             src["prompt"] += "\n本次分镜微调要求：" + request["shotNotes"]
         line = request.get("shot", {}).get("line")
         if line and not request.get("voiceLines") and line not in src["prompt"]:
@@ -243,6 +288,12 @@ def payload(folder, request, links=None):
         files.extend(asset["file"] for asset in selection["assets"])
         files.extend(selection.get("viewRefs", []))
         expected = [f"ref-{n}{Path(file).suffix}" for n, file in enumerate(dict.fromkeys(files), 1)]
+        originals = len(expected)
+        for guide in request.get("blockingGuides", []):
+            number = len(expected) + 1
+            if guide["image"] != number or not 1 <= guide["source"] <= originals:
+                raise ValueError("人物站位图与本镜场景不匹配，请重新生成本镜。")
+            expected.append(f"ref-{number}.jpg")
         if request.get("refs") != expected or len(request.get("referenceLabels", [])) != len(expected):
             raise ValueError("任务图片清单与本镜选定的参考图不一致，请从当前分镜重新生成。")
     direction, voices = voice_prompt(request)
@@ -291,7 +342,8 @@ def submit_attempt(folder, key, request):
             if row[0]:
                 return row[0]
             raise RuntimeError("上次提交尚未取得任务编号。请先在百炼核对任务记录，避免重复扣减额度。")
-        if request.get("requireContinuityPrompt"):
+        layout = blocking_prompt(folder, request) if request.get("blockingTimeline") else None
+        if request.get("requireContinuityPrompt") and not layout:
             directions = folder / "continuity-prompt.json"
             if not directions.is_file():
                 raise ValueError("请先根据前镜实际画面和提示词写入本镜的 continuity-prompt.json。")
@@ -312,12 +364,14 @@ def submit_attempt(folder, key, request):
                 raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
             request = {**request, "prompt": text}
         direction, voices = voice_prompt(request)
-        if voices and len(request["prompt"] + direction) > 20000:
+        if voices and len((layout[0] if layout else request["prompt"]) + direction) > 20000:
             raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
         links = voice_links(folder, voices) if voices else []
-        data = payload(folder, request, links)
+        data = payload(folder, request, links, layout=layout)
         if request.get("kind") in ("video", "segment"):
             record = {"prompt": data["input"]["prompt"]}
+            if layout:
+                record["shotPrompts"] = layout[1]
             if request.get("referenceLabels"):
                 record["referenceLabels"] = request["referenceLabels"]
             atomic_json(folder / "submitted-prompt.json", record)

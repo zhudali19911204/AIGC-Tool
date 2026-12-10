@@ -37,16 +37,20 @@ def asset_fields(data, require_prompt=False):
     return {"name": name, "category": category, "prompt": prompt}
 
 
-def save_reference(stream, dest):
+def read_reference(stream):
     try:
         with Image.open(stream) as im:
             if im.width * im.height > 50_000_000:
                 raise Problem("图片超过 5000 万像素。")
-            image = ImageOps.exif_transpose(im).convert("RGB")
-            image.thumbnail((2048, 2048))
-            image.save(dest, "JPEG", quality=91)
+            return ImageOps.exif_transpose(im).convert("RGB")
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise Problem("无法读取图片，请选择 JPG、PNG 或 WebP。") from exc
+
+
+def save_reference(stream, dest):
+    with read_reference(stream) as image:
+        image.thumbnail((2048, 2048))
+        image.save(dest, "JPEG", quality=91)
 
 
 def add_asset(con, aid, fields, file, source):

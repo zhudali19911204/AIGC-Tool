@@ -176,6 +176,7 @@ def sample():
 class Store:
     def __init__(self, root, resources):
         from .video_library import settle_removals
+        from . import scene_grid
         self.root, self.resources = Path(root).resolve(), Path(resources).resolve()
         for part in ("media", "runs", "exports"):
             (self.root / part).mkdir(parents=True, exist_ok=True)
@@ -191,6 +192,7 @@ class Store:
             con.execute("""CREATE TABLE IF NOT EXISTS scene_views
                         (id TEXT PRIMARY KEY, scene TEXT NOT NULL, name TEXT NOT NULL, file TEXT NOT NULL UNIQUE)""")
             con.execute("CREATE INDEX IF NOT EXISTS scene_views_parent ON scene_views(scene)")
+            scene_grid.setup(con)
             self.remove_unused_scene_views(con)
             con.execute("CREATE TABLE IF NOT EXISTS quick_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, job TEXT NOT NULL UNIQUE)")
             con.execute("""CREATE TABLE IF NOT EXISTS voice_profiles (
@@ -369,6 +371,8 @@ class Store:
         return (self.resources / "web" if key.startswith("demo/") else self.root) / key
 
     def remove_unused_scene_views(self, con):
+        from . import scene_grid
+        scene_grid.cleanup(self, con)
         rows = con.execute("""SELECT id,file FROM scene_views v
                               WHERE NOT EXISTS (SELECT 1 FROM image_assets a WHERE a.id=v.scene)""").fetchall()
         for row in rows:
@@ -413,20 +417,13 @@ class Store:
             raise Problem("已有同一音轨的生成任务，请在「任务与导出」查看或继续原任务。", 409)
 
     def add_job(self, pid, sid, kind, message, expected=None, prepared=None, brief_assets=None, export_mix=None,
-                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None, video_inputs=None, scene_check=None,
-                scene_snapshot=None):
+                narration_source=None, voice_cast=None, line_changes=None, segment_shots=None, video_inputs=None,
+                grid_snapshot=None):
         jid = uid()
         with self.db(write=True) as con:
             project = self.get(con, pid, expected)
             if sid is not None:
                 shot_by_id(project, sid)
-            if scene_check:
-                pending = con.execute("SELECT id FROM jobs WHERE project=? AND kind='scene_check' AND status='running'", (pid,))
-                for row in pending:
-                    path = self.root / "runs" / row["id"] / "input.json"
-                    saved = history.saved_document(path)
-                    if saved.get("contextId") == scene_check["contextId"] and saved.get("intent") == scene_check["intent"]:
-                        return row["id"]
             if kind in ("music", "speech"):
                 self.check_audio_job(con, pid, sid, kind)
             if segment_shots:
@@ -443,10 +440,10 @@ class Store:
                 for shot_id, line in line_changes.items():
                     shot_by_id(project, shot_id)["line"] = line
                 self.put(con, project)
-            if scene_snapshot is not None:
+            if grid_snapshot is not None:
                 from . import staging
-                if scene_snapshot != staging.snapshot(project, staging.targets(project,kind,sid)):
-                    raise Problem("机位资料已更新，请按当前场景重新生成。", 409)
+                if grid_snapshot != staging.grid_snapshot(project, staging.targets(project,kind,sid)):
+                    raise Problem("场景九宫格已更新，请核对本次参考图。", 409)
             if export_mix is not None and (export_mix != project.get("audioMix") or
                                            narration_source is not None and narration_source != project.get("narrationSource")):
                 project["audioMix"] = export_mix

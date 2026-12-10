@@ -1,18 +1,62 @@
+import {gridEditor,gridPanel,sheetPreview} from "./scene-grid.js";
+
 const facings=["面向镜头","背向镜头","向左","向右","向左前方","向右前方","向左后方","向右后方"];
-const statuses={unchecked:"待检查",missing:"需补机位",covered:"已覆盖",none:"未选场景"};
-const angles=scene=>[{id:"base",name:"原始机位",file:scene.file},...(scene.views||[])];
+const angles=scene=>[{id:"base",name:"原始机位",file:scene.file},...(scene.views||[]),...(scene.grid?.cells||[])];
+
+function blockingScenes(project,shot){
+  const ids=project.stageState?.[shot.id]?.scenes||[];
+  if(ids.length)return ids.map(id=>project.shotAssets[id]);
+  return shot.reference?[{id:shot.reference,file:shot.reference,name:"本镜参考图"}]:[];
+}
+
+export function blockingPreview(project,shots,{esc,url}){
+  const layouts=new Map();
+  for(const shot of shots){
+    const marks=project.stageState?.[shot.id]?.marks||[];
+    for(const scene of blockingScenes(project,shot)){
+      const points=marks.filter(m=>m.scene===scene.id);
+      if(!points.length)continue;
+      const key=JSON.stringify([scene.id,points]);
+      if(!layouts.has(key))layouts.set(key,{scene,points,shots:[]});
+      layouts.get(key).shots.push(project.shots.indexOf(shot)+1);
+    }
+  }
+  if(!layouts.size)return "";
+  const views=Array.from(layouts.values(),({scene,points,shots:numbers})=>{
+    const pins=points.map(mark=>{
+      const name=project.shotAssets[mark.character].name;
+      const pin=(point,side,label)=>`<span class="blocking-pin" data-point="${side}" style="left:${point.x*100}%;top:${point.y*100}%"><span>${esc(label)}</span></span>`;
+      return [pin(mark,"start",name),mark.end?pin(mark.end,"end",name+" · 终"):""].join("");
+    }).join("");
+    return `<figure><figcaption>${esc(scene.name)} · 镜头 ${numbers.join("、")}</figcaption><div class="blocking-frame"><div class="blocking-map"><img src="${url(scene.file)}" loading="lazy" alt="${esc(scene.name+"站位预览")}"><div class="blocking-pins">${pins}</div></div></div></figure>`;
+  });
+  return `<details class="blocking-preview"><summary>查看本次人物站位</summary>${views.join("")}</details><p class="hint">生成时会附上站位图，并按标记调整拍摄提示词。</p>`;
+}
+
+export function gridVersions(project,shots){
+  const versions={};
+  for(const s of shots)for(const id of project.stageState?.[s.id]?.scenes||[]){
+    const grid=project.shotAssets[id]?.grid;
+    if(grid)versions[id]=grid.id;
+  }
+  return versions;
+}
 
 export function extraSceneRefs(project,shot){
   const info=project.stageState?.[shot.id],refs=[];
   for(const id of info?.scenes||[]){
     const scene=project.shotAssets[id],keys=new Set();
     const rows=info.rows.filter(r=>r.scene===id),marks=info.marks.filter(m=>m.scene===id);
-    if((rows.length||marks.length)&&!shot.assetIds.includes(id))keys.add("base");
+    if((scene.grid||rows.length||marks.length)&&!shot.assetIds.includes(id))refs.push({file:scene.file,name:"场景 · "+scene.name});
+    if(scene.grid){
+      if(scene.grid.file!==scene.file)refs.push({file:scene.grid.file,name:scene.name+" · 多机位九宫格"});
+      const chosen=scene.grid.cells.find(c=>c.id===shot.sceneAngles?.[id]);
+      if(chosen)keys.add(chosen.id);
+    }
     for(const row of rows)for(const key of row.views)if(key!=="base")keys.add(key);
-    for(const m of marks)if(m.view!=="base")keys.add(m.view);
     for(const key of keys){
       const view=angles(scene).find(v=>v.id===key);
-      if(view)refs.push({file:view.file,name:key==="base"?"场景 · "+scene.name:scene.name+" · "+view.name});
+      if(view)refs.push({file:view.file,name:scene.name+" · "+view.name});
     }
   }
   return refs;
@@ -21,69 +65,57 @@ export function extraSceneRefs(project,shot){
 export function createStaging({esc,url,button,field,modal,close,api,toast,project,shot,update,openJob}){
   const attr=(name,value)=>`data-${name}="${esc(value)}"`;
   const opt=(key,label)=>`<option value="${esc(key)}">${esc(label)}</option>`;
-  function panel(p,s,group){
-    const info=p.stageState?.[s.id];
-    if(!info)return '<section class="stage-section"><h3>场景与机位</h3><p class="hint">先在本镜选择场景资产图，即可检查拍摄角度、标记人物站位。</p>'+button("asset-pick","选择资产图","light","image")+'</section>';
-    const siblings=group.shotIds.map(id=>p.shots.find(x=>x.id===id));
-    const overview=siblings.map((x,i)=>{
-      const status=p.stageState[x.id]?.status||"none";
-      return `<button type="button" class="stage-status" data-status="${status}" data-do="stage-goto" ${attr("shot",x.id)} aria-current="${x.id===s.id}" title="${esc(x.title)}">镜 ${i+1} · ${statuses[status]}</button>`;
+  function panel(p,s){
+    const scenes=blockingScenes(p,s),marks=p.stageState?.[s.id]?.marks||[];
+    if(!scenes.length)return '<section class="stage-section"><h3>人物站位</h3><p class="hint">选择场景资产图，或上传本镜的场景照片。</p><div class="stage-actions">'+button("asset-pick","选择场景资产图","light","image")+button("ref","上传参考图","subtle","plus")+'</div></section>';
+    return scenes.map(scene=>{
+      const local=scene.id===s.reference,scope=attr("scene",scene.id);
+      const names=marks.filter(m=>m.scene===scene.id).map(m=>p.shotAssets[m.character].name);
+      const caption=local?"本地参考图":s.assetIds.includes(scene.id)?"本镜场景":"沿用片段场景";
+      return `<section class="stage-section" ${scope}>
+        <button type="button" class="stage-scene" data-do="stage-mark" ${scope} aria-label="${esc("在"+scene.name+"上标记人物站位")}">
+          <img src="${url(scene.file)}" alt=""><span class="stage-scene-name"><strong>${esc(scene.name)}</strong><small>${caption}</small></span><span class="button light">标记人物站位</span></button>
+        ${names.length?`<p class="hint">已标记 · ${esc(names.join("、"))}。生成时自动附上站位图。</p>`:""}
+        ${local?"":gridPanel(scene,s,{esc,url,button})}</section>`;
     }).join("");
-    const cards=info.scenes.map(id=>{
-      const a=p.shotAssets[id],row=info.rows.find(r=>r.scene===id),views=angles(a);
-      const scope=attr("scene",id),marks=info.marks.filter(m=>m.scene===id);
-      const used=(row?.views||[]).map(id=>views.find(v=>v.id===id)?.name).filter(Boolean);
-      const gaps=(row?.missing||[]).map(g=>`<div class="stage-gap"><strong>缺图 · ${esc(g)}</strong><div>${button("stage-view","补充机位图","light","image",scope+" "+attr("gap",g))}</div></div>`).join("");
-      const blocking=marks.map(m=>`${p.shotAssets[m.character].name} · ${views.find(v=>v.id===m.view)?.name} · ${m.facing}`).join(" / ");
-      return `<section class="stage-section" ${scope}><div class="stage-scene"><img src="${url(a.file)}" alt=""><div><h3>${esc(a.name)}</h3><small>${s.assetIds.includes(id)?"本镜场景":"沿用片段场景"} · ${views.length} 个机位</small></div></div>
-        ${row?`<p class="stage-reason">${esc(row.reason)}</p>`:""}${used.length?`<p class="hint">拍摄参考 · ${esc(used.join("、"))}</p>`:""}${gaps}
-        ${row?.alternative?button("stage-camera","预览备选运镜","text-btn","",scope):""}
-        ${field("站位参考机位",`<select data-stage-angle>${views.map(v=>opt(v.id,v.name)).join("")}</select>`)}
-        ${blocking?`<p class="hint">${esc(blocking)}</p>`:""}
-        ${row?.projections?.length?'<p class="hint">AI 已推算其他机位的落点，打开对应机位可预览并采用。</p>':""}
-        <div class="stage-actions">${button("stage-mark","标记人物站位","light","pencil",scope)}${button("stage-view","添加机位图","subtle","plus",scope)}</div></section>`;
-    }).join("");
-    return `<section class="stage-section"><div class="field-title"><h3>片段 ${group.number} · 机位检查</h3></div><div class="stage-statuses">${overview}</div>
-      <p class="hint">结合剧本逐镜核对场景图，检查运镜途中会露出的区域。</p>${button("stage-check","AI 检查本段机位","light wide","spark")}</section>${cards}`;
   }
-
   function context(el){
-    const p=project(),s=shot(),scene=p.shotAssets[el.dataset.scene];
-    if(!scene||!p.stageState[s.id]?.scenes.includes(scene.id))throw Error("本镜场景已改变，请重新选择。");
-    const selected=el.closest(".stage-section")?.querySelector("[data-stage-angle]")?.value||"base";
-    return {p,s,scene,view:angles(scene).find(v=>v.id===selected),revision:p.revision};
+    const p=project(),s=shot(),scene=blockingScenes(p,s).find(a=>a.id===el.dataset.scene);
+    if(!scene)throw Error("本镜场景已改变，请重新选择。");
+    return {p,s,scene,revision:p.revision};
   }
   const current=(ctx,form)=>project()?.id===ctx.p.id&&shot()?.id===ctx.s.id&&!!form.closest("dialog[open]");
   const path=ctx=>"/api/projects/"+ctx.p.id+"/shots/"+ctx.s.id;
   function markerEditor(ctx){
-    const {p,s,scene,view}=ctx,key=scene.id+"/"+view.id;
+    const {p,s,scene}=ctx,key=scene.id+"/base",local=scene.id===s.reference;
     const group=p.segments.find(g=>g.shotIds.includes(s.id)),siblings=p.shots.filter(x=>group.shotIds.includes(x.id));
     const cast=ids=>[...new Set(ids)].map(id=>p.shotAssets[id]).filter(a=>a?.category==="character");
-    const all=cast(siblings.flatMap(x=>x.assetIds)),own=cast(s.assetIds);
+    const own=cast(s.assetIds),all=local?own:cast(siblings.flatMap(x=>x.assetIds));
     if(!all.length){
       modal("标记人物站位",'<p class="modal-copy">先为分镜选择出场人物，再在场景图上标记脚下落点。</p>',button("asset-pick","选择分镜资产图","accent","image"));
       return;
     }
-    const defaults=siblings.reduce((list,x)=>x.segmentBlocking?.[key]??list,[]);
+    const defaults=local?[]:siblings.reduce((list,x)=>x.segmentBlocking?.[key]??list,[]).filter(m=>all.some(a=>a.id===m.character));
     const scoped=Object.hasOwn(s.shotBlocking||{},key);
     const drafts={segment:structuredClone(defaults),shot:structuredClone((s.shotBlocking?.[key]??defaults).filter(m=>own.some(a=>a.id===m.character)))};
-    modal("标记人物站位",`<form id="blocking-editor"><p class="hint">${esc(scene.name)} · ${esc(view.name)} · 片段 ${group.number}</p>
-      <div class="field-grid">${field("应用范围",`<select name="scope">${opt("segment","本片段默认站位")}${own.length?opt("shot","仅当前分镜"):""}</select>`)}
-      ${field("出场人物",'<select name="character"></select>')}</div>
-      <p class="hint">选中人物后，点击脚下落点。拖动图钉可微调，也可用方向键逐步移动。</p>
+    const scopeField=local?'<input type="hidden" name="scope" value="shot">':field("应用范围",`<select name="scope">${opt("segment","本片段默认站位")}${own.length?opt("shot","仅当前分镜"):""}</select>`);
+    modal("标记人物站位",`<form id="blocking-editor"><p class="hint">${esc(scene.name)} · 片段 ${group.number}</p>
+      <div class="${local?"":"field-grid"}">${field("出场人物",'<select name="character"></select>')}${scopeField}</div>
+      <p class="hint">选好人物，在原图上点击人物脚下的位置。拖动标记可微调。</p>
       <div class="blocking-frame"><div class="blocking-map" tabindex="0" role="group" aria-label="在场景图上标记人物脚下位置">
-      <img src="${url(view.file)}" draggable="false" alt="${esc(scene.name+" · "+view.name)}"><div class="blocking-pins"></div></div></div>
+      <img src="${url(scene.file)}" draggable="false" alt="${esc(scene.name+"原图")}"><div class="blocking-pins"></div></div></div>
+      <p class="hint" data-position aria-live="polite"></p>
+      <details class="blocking-options"><summary>朝向与走位（选填）</summary>
       <div class="field-grid">${field("标记位置",`<select name="point">${opt("start","起点 / 站位")}${opt("end","走位终点")}</select>`)}
-      ${field("人物朝向",`<select name="facing">${facings.map(f=>opt(f,f)).join("")}</select>`)}</div>
-      ${field("空间参照（选填）",'<input name="anchor" maxlength="200" placeholder="如：面对机库大门，站在黄线内侧">')}
-      <p class="hint" data-position aria-live="polite"></p><div class="stage-actions"><button type="button" class="text-btn" data-use-projection hidden>采用 AI 落点建议</button><button type="button" class="text-btn" data-remove-mark>移除此标记</button>
-      ${scoped?'<button type="button" class="text-btn" data-inherit>恢复片段站位</button>':""}</div></form>`,
+      ${field("人物朝向",`<select name="facing">${opt("","随镜头安排")}${facings.map(f=>opt(f,f)).join("")}</select>`)}</div>
+      ${field("空间参照",'<input name="anchor" maxlength="200" placeholder="如：站在大门右侧的黄线内">')}</details>
+      <div class="stage-actions"><button type="button" class="text-btn" data-remove-mark>移除此标记</button>
+      ${scoped&&!local?'<button type="button" class="text-btn" data-inherit>恢复片段站位</button>':""}</div></form>`,
       button("close","取消","light")+button("stage-save-marks","保存站位","accent","check"));
     const form=document.querySelector("#blocking-editor"),f=form.elements,map=form.querySelector(".blocking-map");
-    f.scope.value=scoped&&own.length?"shot":"segment";
+    f.scope.value=local||(scoped&&own.length)?"shot":"segment";
     let activePointer=null, removeOverride=false;
     const list=()=>drafts[f.scope.value],selected=()=>list().find(m=>m.character===f.character.value);
-    const suggested=()=>p.stageState[s.id].rows.find(r=>r.scene===scene.id)?.projections.find(m=>m.view===view.id&&m.character===f.character.value);
     function renderPins(){
       const pins=[];
       for(const m of list()){
@@ -92,13 +124,11 @@ export function createStaging({esc,url,button,field,modal,close,api,toast,projec
       }
       map.querySelector(".blocking-pins").innerHTML=pins.join("");
       const m=selected(),pt=f.point.value==="end"?m?.end:m;
-      const rec=suggested(),label=pt?`从左 ${Math.round(pt.x*100)}% · 从上 ${Math.round(pt.y*100)}%`:"尚未标记，点击图中地面设置。";
-      form.querySelector("[data-position]").textContent=label+(rec?`　AI 建议落点：从左 ${Math.round(rec.x*100)}%、从上 ${Math.round(rec.y*100)}% · ${rec.anchor||rec.facing}`:"");
-      form.querySelector("[data-use-projection]").hidden=!rec;
+      form.querySelector("[data-position]").textContent=pt?`从左 ${Math.round(pt.x*100)}% · 从上 ${Math.round(pt.y*100)}%`:"";
       form.querySelector("[data-remove-mark]").disabled=!pt;
     }
     function selectPerson(){
-      const m=selected();f.facing.value=m?.facing||facings[0];f.anchor.value=m?.anchor||"";renderPins();
+      const m=selected();f.facing.value=m?.facing||"";f.anchor.value=m?.anchor||"";renderPins();
     }
     function changeScope(){
       const people=f.scope.value==="segment"?all:own,prev=f.character.value;
@@ -121,10 +151,15 @@ export function createStaging({esc,url,button,field,modal,close,api,toast,projec
       if(r.width&&r.height)setPoint((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height);
     }
     map.onpointerdown=e=>{
-      if(e.button!==0||!map.querySelector("img").naturalWidth)return;
+      if(e.button!==0||activePointer!==null||!map.querySelector("img").naturalWidth)return;
       const pin=e.target.closest("[data-character]");
-      if(pin){f.character.value=pin.dataset.character;f.point.value=pin.dataset.point;selectPerson()}
-      activePointer=e.pointerId;map.setPointerCapture(e.pointerId);map.focus();if(!pin)place(e);e.preventDefault();
+      if(pin){
+        f.character.value=pin.dataset.character;f.point.value=pin.dataset.point;
+        if(f.point.value==="end")form.querySelector("details").open=true;
+        selectPerson();
+      }
+      activePointer=e.pointerId;map.setPointerCapture(e.pointerId);
+      map.focus({preventScroll:true});if(!pin)place(e);e.preventDefault();
     };
     map.onpointermove=e=>{if(e.pointerId===activePointer)place(e)};
     map.onlostpointercapture=()=>{activePointer=null};
@@ -133,12 +168,11 @@ export function createStaging({esc,url,button,field,modal,close,api,toast,projec
       const m=selected(),pos=(f.point.value==="end"?m?.end:m)||m||{x:.5,y:.5};
       e.preventDefault();setPoint(pos.x+shift[0],pos.y+shift[1]);
     };
-    f.scope.onchange=changeScope;f.character.onchange=selectPerson;f.point.onchange=renderPins;
+    f.scope.onchange=changeScope;f.character.onchange=()=>{f.point.value="start";selectPerson()};f.point.onchange=renderPins;
     f.facing.onchange=()=>{if(selected())selected().facing=f.facing.value};
     f.anchor.oninput=()=>{if(selected())selected().anchor=f.anchor.value};
-    form.querySelector("[data-use-projection]").onclick=()=>{
-      const m=suggested();if(!m)return;
-      f.point.value="start";setPoint(m.x,m.y);Object.assign(selected(),{facing:m.facing,anchor:m.anchor});selectPerson();
+    form.querySelector("details").ontoggle=e=>{
+      if(!e.currentTarget.open){f.point.value="start";renderPins()}
     };
     form.querySelector("[data-remove-mark]").onclick=()=>{
       const m=selected();if(!m)return;
@@ -148,8 +182,8 @@ export function createStaging({esc,url,button,field,modal,close,api,toast,projec
     if(inherit)inherit.onclick=()=>{removeOverride=true;document.querySelector('[data-do="stage-save-marks"]').click()};
     form.save=async()=>{
       if(!current(ctx,form))return;
-      const result=await api(path(ctx)+"/blocking","PUT",{scene:scene.id,view:view.id,revision:ctx.revision,scope:removeOverride?"inherit":f.scope.value,marks:list()});
-      if(current(ctx,form)){close();update(result);toast("人物站位已保存")}
+      const result=await api(path(ctx)+"/blocking","PUT",{scene:scene.id,revision:ctx.revision,scope:removeOverride?"inherit":f.scope.value,marks:list()});
+      if(current(ctx,form)){close();update(result);toast("人物站位已保存，下次生成时生效")}
     };
     changeScope();
   }
@@ -192,40 +226,44 @@ export function createStaging({esc,url,button,field,modal,close,api,toast,projec
         const body=new FormData();for(const [k,v] of Object.entries(data))body.append(k,v);
         body.append("file",f.file.files[0]);body.append("revision",ctx.revision);
         const result=await api(path(ctx)+"/scene-views","POST",body);
-        if(current(ctx,form)){close();update(result);toast("机位图已加入场景，可以重新检查本段")}
+        if(current(ctx,form)){close();update(result);toast("机位图已加入场景")}
       }
     };
   }
-  function alternative(ctx){
-    const {p,s,scene}=ctx,alt=p.stageState[s.id].rows.find(r=>r.scene===scene.id)?.alternative;
-    if(!alt)throw Error("本镜机位方案已更新。");
-    const fields={camera:"景别与运镜",visual:"画面描述",prompt:"万相提示词"};
-    modal("预览备选运镜",`<form id="stage-camera-form"><p class="hint">按已有机位重排本镜。采用后可重新检查片段。</p>${Object.entries(fields).map(([k,label])=>field(label,`<textarea name="${k}" maxlength="12000" rows="3">${esc(alt[k])}</textarea>`)).join("")}</form>`,
-      button("close","取消","light")+button("stage-save-camera","采用运镜","accent","check"));
-    const form=document.querySelector("#stage-camera-form");
-    form.save=async()=>{
-      if(!current(ctx,form))return;
-      const data=Object.fromEntries(new FormData(form));
-      const result=await api(path(ctx),"PATCH",{...data,revision:ctx.revision});
-      if(current(ctx,form)){close();update(result);toast("已采用运镜，可以重新检查本段")}
-    };
-  }
   async function handle(action,el){
-    if(action==="stage-save-marks"||action==="stage-submit-view"||action==="stage-save-camera")return el.closest("dialog").querySelector("form")?.save();
-    if(action==="stage-check"){
-      const p=project(),s=shot();
-      const job=await api("/api/projects/"+p.id+"/jobs","POST",{kind:"scene_check",shot:s.id,revision:p.revision});
-      if(project()?.id===p.id&&shot()?.id===s.id)await openJob(job);
-      return;
-    }
-    const ctx=context(el);
-    if(action==="stage-mark")return markerEditor(ctx);
-    if(action==="stage-view")return viewEditor(ctx,el.dataset.gap||"");
-    if(action==="stage-camera")return alternative(ctx);
+    if(["stage-save-marks","stage-submit-view","stage-save-grid","stage-confirm-remove"].includes(action))return el.closest("dialog").querySelector("form")?.save();
+    const ctx=context(el),{p,s,scene}=ctx;
+    const active=()=>project()?.id===p.id&&shot()?.id===s.id;
+    if(action==="stage-grid-edit"){
+      const [fresh,assets]=await Promise.all([api("/api/projects/"+p.id),api("/api/assets")]);
+      if(!active()||fresh.revision<project().revision)return;
+      const freshScene=fresh.shotAssets[scene.id];
+      if(fresh.revision!==ctx.revision||freshScene?.grid?.id!==scene.grid?.id)update(fresh);
+      if(!fresh.stageState[s.id]?.scenes.includes(scene.id))throw Error("本镜已更换场景，请选择当前场景。");
+      gridEditor({p:fresh,s,scene:freshScene,revision:fresh.revision},assets,{esc,url,modal,button,field,api,current,close,update,toast,openJob});
+    }else if(action==="stage-angle"){
+      const result=await api(path(ctx)+"/scene-angle","PUT",{scene:scene.id,grid:scene.grid.id,cell:el.dataset.cell||null,revision:ctx.revision});
+      if(active())update(result);
+    }else if(action==="stage-grid-remove"){
+      modal("移除场景九宫格",`<form id="remove-grid"><p class="modal-copy">移除后，引用「${esc(scene.name)}」的分镜将使用其余参考图。</p></form>`,button("close","取消")+button("stage-confirm-remove","移除九宫格","danger","trash"));
+      const form=document.querySelector("#remove-grid");
+      form.save=async()=>{
+        if(!current(ctx,form))return;
+        const data=new FormData();for(const [k,v] of Object.entries({scene:scene.id,grid:scene.grid.id,revision:ctx.revision,mode:"remove"}))data.append(k,v);
+        const result=await api(path(ctx)+"/scene-grid","PUT",data);
+        if(current(ctx,form)){close();update(result);toast("已移除场景九宫格")}
+      };
+    }else if(action==="stage-mark")return markerEditor(ctx);
   }
   function review(job,data){
     const p=project(),s=p.shots.find(x=>x.id===job.shot);
     const original=p.shotAssets[data.scene];
+    if(job.kind==="scene_grid"){
+      const source=original?`<details class="grid-original"><summary>对照场景原图</summary><img src="${url(original.file)}" alt="${esc(data.sceneName)}原图"></details>`:"";
+      modal("预览场景九宫格",`<p class="modal-copy">${esc(data.sceneName)} · 确认后将供引用此场景的分镜使用。</p>`+sheetPreview("/api/jobs/"+job.id+"/scene-preview?v="+encodeURIComponent(data.sourceDigest),esc)+source,
+        button("close","返回")+button("adopt","确认使用九宫格","accent","check",`data-id="${job.id}" ${attr("project",p.id)} ${attr("shot",s?.id||"")} ${attr("digest",data.sourceDigest)} data-grid-adopt`));
+      return;
+    }
     const img=(src,label)=>`<figure><img src="${src}" alt="${esc(label)}"><figcaption>${esc(label)}</figcaption></figure>`;
     modal("确认场景机位图",`<p class="modal-copy">${esc(data.sceneName)} · ${esc(data.name)}</p><div class="scene-compare">${original?img(url(original.file),"原始机位"):""}${img("/api/jobs/"+job.id+"/scene-preview?v="+encodeURIComponent(data.sourceDigest),data.name)}</div>`,
       button("close","返回","light")+(s&&original?button("stage-revise","调整后补绘","light","pencil",attr("id",job.id)):"")+

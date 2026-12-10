@@ -7,8 +7,9 @@ import uuid
 
 from . import continuity, export
 from .assets import SHOT_IMAGE_LIMIT
-from .store import Problem, quick_shot_id, seconds
+from .store import Problem, quick_shot_id, seconds, shot_assets
 from .vision import shot_references
+from .wan_tool import remove_named_image_tags
 
 
 MAX_SECONDS = 30
@@ -114,7 +115,10 @@ def fingerprint(project, shots, edges):
     return continuity.signature([*rows, {"edges":edges, **{k:project[k] for k in ("ratio","quality","style")}}])
 
 
-def bind_image_numbers(text, numbers):
+def bind_image_numbers(text, numbers, assets=()):
+    # Named annotations in a saved script can refer to the original brief's numbering.
+    # The current shot already binds each asset by name. Keep bare local references.
+    text = remove_named_image_tags(text, (a["name"] for a in assets))
     return re.sub(r"(?:参考图|(?<!构)图)\s*([1-9]\d*)", lambda m: numbers.get(m[1], m[0]), text)
 
 
@@ -147,7 +151,7 @@ def prepare(store, project, sid, meta, match):
             raise Problem(f"请先填写分镜「{shot['title']}」的画面或提示词。")
         end = start + shot["duration"]
         line = f"第{i}镜 [{start}–{end}秒] {shot['title']}。"
-        content = bind_image_numbers("。".join(details), image_numbers)
+        content = bind_image_numbers("。".join(details), image_numbers, shot_assets(project, shot))
         line += "。".join([*bindings, content])
         if shot["prompt"] and shot.get("promptContext") == {"refineText": hashlib.sha256(shot["prompt"].encode()).hexdigest()}:
             line += "\n当前画面描述和运镜已修订，按这两项拍摄，沿用原提示词中与新调度一致的细节。"
@@ -204,6 +208,7 @@ def cut_clip(source, target, start, duration, *, fit_one_second=False):
 
 def import_video(store, job, folder, task):
     spec = continuity.archived_input(folder / "input.json")
+    revised = continuity.archived_input(folder / "submitted-prompt.json").get("shotPrompts", {})
     plan = spec["plannedShots"]
     full = "media/" + job["id"] + ".mp4"
     original = store.asset(full)
@@ -238,7 +243,7 @@ def import_video(store, job, folder, task):
             if shot is None:
                 continue
             take = dict(id=tid, file=key, source=f"万相 · 片段 {spec['segmentNumber']}", task=task,
-                        segmentJob=job["id"], segmentFile=full, prompt=row["prompt"] or row["visual"])
+                        segmentJob=job["id"], segmentFile=full, prompt=revised.get(row["id"]) or row["prompt"] or row["visual"])
             if cast:
                 take["voiceCast"] = [r for r in cast if not r.get("assetId") or r["assetId"] in row["assetIds"]]
                 take["baseDubbing"] = row["baseDubbing"]

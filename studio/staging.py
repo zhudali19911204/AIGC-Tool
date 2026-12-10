@@ -1,9 +1,10 @@
-"""Scene views, blocking marks and the storyboard's pre-generation camera check."""
+"""Scene views, shared camera grids and blocking marks for storyboard generation."""
 import hashlib
 import json
 import math
 
 from .store import Problem, pick, shot_assets, shot_by_id, string
+from . import scene_grid
 
 
 BASE = "base"
@@ -22,12 +23,6 @@ base 表示原始场景图。缺图时为每个不同角度填写简短、可复
 已覆盖时 missing 为空数组。请勿宣称已经生成视频。"""
 
 
-class CoverageGap(Problem):
-    def __init__(self, shot):
-        super().__init__(f"「{shot['title']}」还有待补的机位图。可去「高级」补图，也可取消勾选「生成前检查机位」后直接生成。", 422)
-        self.shot = shot["id"]
-
-
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -37,6 +32,7 @@ def with_views(con, assets):
     for a in scenes.values():
         a["views"] = []
     if scenes:
+        scene_grid.attach(con, scenes)
         rows = con.execute("SELECT id,scene,name,file FROM scene_views WHERE scene IN (SELECT value FROM json_each(?)) ORDER BY rowid",
                            (json.dumps(list(scenes)),))
         for row in rows:
@@ -45,7 +41,7 @@ def with_views(con, assets):
 
 
 def catalogue(scene):
-    return [{"id": BASE, "name": "原始机位", "file": scene["file"]}, *scene.get("views", [])]
+    return [{"id": BASE, "name": "原始机位", "file": scene["file"]}, *scene.get("views", []), *scene.get("grid", {}).get("cells", [])]
 
 
 def view_for(scene, key):
@@ -72,13 +68,18 @@ def mark(value, characters):
     if not isinstance(value, dict) or not isinstance(value.get("character"), str) or value["character"] not in characters:
         raise Problem("站位人物必须来自选定的人物资产。")
     result = dict(character=value["character"], x=coordinate(value.get("x")), y=coordinate(value.get("y")),
-                  facing=pick(value.get("facing"), FACINGS), anchor=string(value.get("anchor", ""), 200))
+                  facing=pick(value.get("facing", ""), ("", *FACINGS)), anchor=string(value.get("anchor", ""), 200))
     if value.get("end") is not None:
         end = value["end"]
         if not isinstance(end, dict):
             raise Problem("请选择有效的走位终点。")
         result["end"] = dict(x=coordinate(end.get("x")), y=coordinate(end.get("y")))
     return result
+
+
+def blocking_sources(shot, scene_ids):
+    """Prefer the selected scenes. A standalone reference belongs only to its own shot."""
+    return scene_ids or ([shot["reference"]] if shot.get("reference") else [])
 
 
 def populate(project):
@@ -90,7 +91,7 @@ def populate(project):
     for group in project["segments"]:
         shots = [lookup[sid] for sid in group["shotIds"]]
         explicit = [[a["id"] for a in shot_assets(project, s) if a["category"] == "scene"] for s in shots]
-        if not any(explicit):
+        if not any(explicit) and not any(s.get("reference") and s.get("shotBlocking") for s in shots):
             continue
         current = []
         defaults = {}
@@ -101,12 +102,11 @@ def populate(project):
             current = ids or current
             chars = {a["id"] for a in shot_assets(project, s) if a["category"] == "character"}
             marks = []
-            for scene in current:
-                for v in catalogue(assets[scene]):
-                    key = scene + "/" + v["id"]
-                    saved = s.get("shotBlocking", {}).get(key, defaults.get(key, []))
-                    marks.extend(dict(m, scene=scene, view=v["id"]) for m in saved if m["character"] in chars)
-            if current:
+            for scene in blocking_sources(s, current):
+                key = scene + "/" + BASE
+                saved = s.get("shotBlocking", {}).get(key, defaults.get(key, []) if current else [])
+                marks.extend(dict(m, scene=scene, view=BASE) for m in saved if m["character"] in chars)
+            if current or marks:
                 state[s["id"]] = dict(scenes=current, marks=marks, status="unchecked", rows=[])
             context.append([[s.get(k) for k in ("id","title","visual","camera","prompt","duration","line","reference")],
                             [[a["id"],a["name"],a["category"],a["file"],a["prompt"]] for a in shot_assets(project,s)], current, marks])
@@ -127,11 +127,15 @@ def populate(project):
 def set_blocking(project, sid, data):
     shot = shot_by_id(project, sid)
     scene = data.get("scene")
-    if scene not in project["stageState"].get(sid, {}).get("scenes", []):
-        raise Problem("请先为分镜选择场景资产。", 409)
-    view = view_for(project["shotAssets"][scene], data.get("view"))
-    key = scene + "/" + view["id"]
+    scenes = project["stageState"].get(sid, {}).get("scenes", [])
+    if scene not in blocking_sources(shot, scenes):
+        raise Problem("本镜的场景图已更换，请在当前图片上标记站位。", 409)
+    if data.get("view", BASE) != BASE:
+        raise Problem("请打开当前场景原图，重新点选人物站位。", 409)
+    key = scene + "/" + BASE
     scope = pick(data.get("scope"), ("shot", "segment", "inherit"))
+    if not scenes and scope != "shot":
+        raise Problem("单独上传的参考图只用于当前分镜。")
     if scope == "inherit":
         shot.get("shotBlocking", {}).pop(key, None)
         return
@@ -142,13 +146,13 @@ def set_blocking(project, sid, data):
         raise Problem("请核对人物站位。")
     marks = [mark(m, chars) for m in data["marks"]]
     if len({m["character"] for m in marks}) != len(marks):
-        raise Problem("每个人物在同一机位只设置一个起点。")
+        raise Problem("每个人物在同一张场景图上只设置一个起点。")
     for s in targets:
         s.setdefault("segmentBlocking" if scope == "segment" else "shotBlocking", {})[key] = marks
 
 
 def targets(project, kind, sid):
-    if kind == "video":
+    if kind in ("video", "prompt", "optimize"):
         return [shot_by_id(project, sid)]
     if kind == "rough":
         return project["shots"]
@@ -156,34 +160,15 @@ def targets(project, kind, sid):
     return members(project, sid)[1]
 
 
-def first_unchecked(project, shots, notes="", target=None):
-    unchecked = None
+def grid_snapshot(project, shots):
+    result = []
     for shot in shots:
-        info = project["stageState"].get(shot["id"])
-        if not info:
-            continue
-        expected = notes if shot["id"] == target else ""
-        if info["status"] == "unchecked" or info.get("notes", "") != expected:
-            unchecked = unchecked or shot["id"]
-        elif info["status"] == "missing":
-            raise CoverageGap(shot)
-    return unchecked
-
-
-def snapshot(project, shots):
-    return digest([project["stageState"].get(s["id"]) for s in shots])
-
-
-def prior_intent(project, sid):
-    shot = shot_by_id(project, sid)
-    intent = shot.get("sceneCheck", {}).get("intent", {})
-    if intent.get("kind") == "rough":
-        return intent
-    if intent.get("kind") in ("video", "segment") and any(
-        sid in group["shotIds"] and intent.get("shot") in group["shotIds"] for group in project["segments"]
-    ):
-        return intent
-    return {}
+        for aid in project.get("stageState", {}).get(shot["id"], {}).get("scenes", []):
+            scene = project["shotAssets"][aid]
+            if scene.get("grid"):
+                angle = scene_grid.chosen(scene, shot)
+                result.append([shot["id"], aid, scene["grid"]["id"], angle["id"] if angle else None])
+    return result
 
 
 def plan(project, sid, options):
@@ -230,16 +215,20 @@ def image_plan(project, sid, data):
     scene, source, name = view_spec(project, sid, data)
     shot = shot_by_id(project, sid)
     notes = string(data.get("notes", ""), 2000)
-    reason = next((r["reason"] for r in project["stageState"][sid]["rows"] if r["scene"] == scene["id"]), "")
     prompt = (f"根据所附同一场景「{scene['name']}」的实际参考图绘制新的空场机位「{name}」。"
               f"保留建筑结构、出入口、固定物件的空间关系、材质与光照。新角度中可见的共有地标应能与原图对照。"
               f"场景描述：{scene['prompt'][:2000]}。镜头要拍：{shot['camera'][:900]}。{shot['visual'][:1400]}。"
-              f"机位检查：{reason[:900]}。用户对画外空间的设计：{notes}。单幅干净的场景图，画面无人物、站位标记或标注。")
+              f"用户对画外空间的设计：{notes}。单幅干净的场景图，画面无人物、站位标记或标注。")
     refs = [scene["file"]]
     prompt += "图1为该场景的原始机位。"
     if source["id"] != BASE:
         refs.append(source["file"])
         prompt += f"图2为同一场景已确认的「{source['name']}」机位，依照两张图的共同地标安排新机位。"
+    if scene.get("grid"):
+        sheet = scene["grid"]["file"]
+        if sheet not in refs:
+            refs.append(sheet)
+        prompt += f"图{refs.index(sheet)+1}是同一场景的九宫格，参照各格的门窗、固定物件与光照，输出单幅新机位照片。"
     size = {"9:16":"1024*1536", "1:1":"1024*1024"}.get(project["ratio"], "1536*1024")
     return dict(kind="scene_view", scene=scene["id"], name=name, category="scene", prompt=prompt, size=size,
                 style=project["style"], sceneName=scene["name"], source=source["id"], notes=notes), refs
@@ -319,36 +308,61 @@ def references(project, shot):
         scene = project["shotAssets"][aid]
         rows = [r for r in info["rows"] if r["scene"] == aid]
         marks = [m for m in info["marks"] if m["scene"] == aid]
-        keys = [BASE] if (rows or marks) and aid not in shot.get("assetIds", []) else []
+        grid = scene.get("grid")
+        keys = []
+        if (grid or rows or marks) and aid not in shot.get("assetIds", []):
+            refs.append((scene["file"], f"场景「{scene['name']}」"))
+        if grid:
+            if grid["file"] != scene["file"]:
+                refs.append((grid["file"], f"场景「{scene['name']}」多机位九宫格"))
+            cell = scene_grid.chosen(scene, shot)
+            if cell:
+                keys.append(cell["id"])
         keys += [v for row in rows for v in row["views"] if v != BASE]
-        keys += [m["view"] for m in marks if m["view"] != BASE]
         for key in dict.fromkeys(keys):
             view = view_for(scene,key)
-            label = f"场景「{scene['name']}」"
-            if key != BASE:
-                label += f"机位「{view['name']}」"
+            label = f"场景「{scene['name']}」机位「{view['name']}」"
             refs.append((view["file"], label))
     return refs
 
 
-def directions(project, shots):
+def directions(project, shots, guides=()):
     lines = []
     start = 0
+    layouts = {(sid, g["scene"]): g for g in guides for sid in g["shots"]}
     for shot in shots:
         info = project.get("stageState", {}).get(shot["id"], {})
-        for aid in info.get("scenes", []):
-            scene = project["shotAssets"][aid]
-            views = [view_for(scene, v)["name"] for r in info["rows"] if r["scene"] == aid for v in r["views"]]
-            marks = [m for m in info["marks"] if m["scene"] == aid]
-            if not (views or marks):
+        scene_ids = info.get("scenes") or ([shot["reference"]] if info.get("marks") else [])
+        for aid in scene_ids:
+            scene = project["shotAssets"].get(aid) or {"name":f"{shot['title']} · 站位原图"}
+            views = [view_for(scene, v)["name"] for r in info.get("rows", []) if r["scene"] == aid for v in r["views"]]
+            marks = [m for m in info.get("marks", []) if m["scene"] == aid]
+            grid = scene.get("grid")
+            if not (grid or views or marks):
                 continue
             line = f"[{start}–{start+shot['duration']}秒] {shot['title']}，{scene['name']}。"
+            if grid:
+                cell = scene_grid.chosen(scene, shot)
+                line += "该场景九宫格从左到右、从上到下为1至9号，九格均为同一空间的不同机位。"
+                line += f"本镜使用第{cell['number']}格作为主机位，另附该格单图。" if cell else "依据本镜运镜选用相符的格子。"
+                line += "切换视角时依据各格共有地标，保持门窗、家具位置和光照方向一致。成片始终是单幅全屏画面，不呈现九宫格、分屏、编号或格线。"
             if views:
                 line += "机位参考：" + "、".join(views) + "。"
+            if marks:
+                line += f"人物站位优先按「{scene['name']}」原图上的用户标记执行。切换视角时依据地标保持人物在场景中的实际位置。"
+            guide = layouts.get((shot["id"], aid))
+            if guide:
+                line += f"图{guide['image']}是图{guide['source']}原图的站位示意。"
+                for point in guide["points"]:
+                    line += f"{point['pin']}号圆点对应图{point['image']}的{point['name']}。"
+                by_height = sorted(guide["points"], key=lambda m: m["y"])
+                for upper, lower in zip(by_height, by_height[1:]):
+                    if lower["y"]-upper["y"] >= .08 and abs(lower["x"]-upper["x"]) <= .12:
+                        line += f"原图上{upper['name']}的脚在{lower['name']}上方，两人沿纵向错开，保持这个前后层次。"
             for m in marks:
                 name = project["shotAssets"][m["character"]]["name"]
-                angle = view_for(scene,m["view"])["name"]
-                line += f" 人物{name}在「{angle}」图的脚下落点（从左、从上）{m['x']:.0%}、{m['y']:.0%}，{m['facing']}。"
+                facing = "，" + m["facing"] if m.get("facing") else ""
+                line += f" 人物{name}在原图的脚下落点（从左、从上）{m['x']:.0%}、{m['y']:.0%}{facing}。"
                 if m["anchor"]:
                     line += "空间参照："+m["anchor"]+"。"
                 if m.get("end"):

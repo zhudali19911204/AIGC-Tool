@@ -419,6 +419,8 @@ class Conversation:
                     text = f"检查片段机位 · {len(data['checkShots'])} 个分镜 · {len(data['catalog'])} 张场景机位图"
                 elif data.get("kind") == "segment":
                     text = f"生成片段 {data['segmentNumber']} · {len(data['plannedShots'])} 个分镜 · {data['duration']} 秒"
+                elif data.get("kind") == "rough":
+                    text = "整片试拍"
                 elif data.get("kind") == "insert_segment":
                     text = f"规划追加片段 · 插入第 {data['insertNumber']} 段 · {data['target']} 秒"
                     if data["assets"]:
@@ -451,6 +453,8 @@ class Conversation:
                     text = f"参考前 {len(shots)} 镜 · {sum(bool(s.get('file')) for s in shots)} 个视频版本 · 生成提示词"
                 else:
                     text = f"生成提示词 · 已附 {count} 张参考图" if count else "按镜头文字生成提示词"
+                if data.get("blockingGuides"):
+                    text += f" · 已附 {len(data['blockingGuides'])} 张人物站位图"
             self._add("user", text)
             self._changed(True)
 
