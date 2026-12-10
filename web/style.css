@@ -20,7 +20,7 @@ dialog{width:min(510px,calc(100vw - 32px));max-height:85vh;color:var(--ink);back
 .chat-head{padding:15px 22px;border-bottom:1px solid var(--line)}
 .chat-head .text-btn{padding:0;margin-bottom:4px;color:var(--muted)}
 .chat-head .text-btn svg{width:13px;height:13px}
-.chat-stream{flex:1 1 auto;min-height:90px;overflow:auto;padding:18px 22px;display:flex;flex-direction:column;align-items:flex-start;gap:12px;scrollbar-gutter:stable}
+.chat-stream{flex:1 1 0;min-height:0;overflow:auto;padding:18px 22px;display:flex;flex-direction:column;align-items:flex-start;gap:12px;scrollbar-gutter:stable}
 .chat-message{max-width:88%;overflow-wrap:anywhere}
 .chat-message>small,.chat-tool small{color:var(--muted);font-size:11px}
 .chat-message>div{white-space:pre-wrap;line-height:1.65;margin-top:3px}
@@ -28,15 +28,46 @@ dialog{width:min(510px,calc(100vw - 32px));max-height:85vh;color:var(--ink);back
 .chat-system,.chat-action{color:var(--muted);font-size:13px}
 .chat-tool{max-width:100%;color:var(--muted);font-size:12px}
 .chat-tool summary{cursor:pointer;overflow-wrap:anywhere}
-.chat-tool pre,.chat-request pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:155px;overflow:auto;margin:6px 0;font-size:12px}
-#chat-permissions:not(:empty){max-height:40%;overflow:auto;padding:8px 18px;border-top:1px solid var(--line)}
-.chat-request{border:1px solid #79563e;border-radius:8px;background:#292520;padding:10px 13px}
-.chat-request fieldset{border:0;margin:8px 0;padding:0}
-.chat-options{display:flex;gap:12px;flex-wrap:wrap;margin:7px 0}
-.chat-options input{width:auto}
+.chat-tool pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:155px;overflow:auto;margin:6px 0;font-size:12px}
+#chat-review{display:flex;flex-direction:column;min-width:0;min-height:0}
+.chat-panel>#chat-review{flex:0 1 auto;max-height:56%;border-top:1px solid var(--line)}
+.chat-review-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 18px}
+.chat-review-bar h3{margin:0;font-size:15px}
+.chat-review-bar .button{min-height:30px;padding:4px 12px}
+#chat-permissions{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scroll-padding-bottom:64px;padding:0 12px 8px 18px}
+.chat-request{min-width:0;border:1px solid #79563e;border-radius:8px;background:#292520}
+.chat-request+.chat-request{margin-top:10px}
+.chat-request-body{padding:14px 16px;overflow-wrap:anywhere;font-size:15px;line-height:1.6}
+.chat-request-body pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;font:14px/1.6 "Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace}
+.chat-request-body details{margin-top:12px;font-size:13px;color:var(--muted)}
+.chat-request-body summary{cursor:pointer}
+.chat-request fieldset{min-width:0;border:0;margin:12px 0 0;padding:0}
+.chat-request legend{padding:0;font-weight:600}
+.chat-options{display:grid;gap:4px;margin:6px 0}
+.chat-options label{display:flex;align-items:baseline;gap:8px;padding:4px 0;cursor:pointer}
+.chat-options input{flex:none;margin:0;accent-color:var(--accent)}
+.chat-options small{display:block;color:var(--muted);font-size:13px}
+.chat-answer{display:block;width:100%;padding:8px 10px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;resize:vertical}
+.chat-request-actions{position:sticky;bottom:0;padding:8px 12px;background:#292520;border-top:1px solid #504337;border-radius:0 0 8px 8px}
+.chat-request-actions .button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#chat-review-error{flex:none;margin:0;padding:4px 18px 10px;color:#ffb39d}
+#chat-review-dialog{width:min(1160px,calc(100vw - 32px));height:min(88dvh,1000px);max-height:calc(100dvh - 24px);overflow:hidden}
+#chat-review-dialog[open]{display:flex;flex-direction:column}
+#chat-review-dialog #chat-review{flex:1}
+#chat-review-dialog #chat-permissions{flex:1}
+#chat-review-dialog .chat-request:only-child{display:flex;flex-direction:column;min-height:100%}
+#chat-review-dialog .chat-request:only-child .chat-request-body{flex:1}
+#chat-review-dialog .chat-answer{min-height:5em}
 .chat-result{padding:8px 20px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
 .chat-composer{padding:12px 18px;border-top:1px solid var(--line);display:flex;align-items:flex-end;gap:10px}
 .chat-composer textarea{flex:1;min-width:0;max-height:120px;resize:vertical}
+@media(max-height:760px){
+  .chat-panel:has(>#chat-review:not([hidden])) .chat-head{padding-block:7px}
+  .chat-panel:has(>#chat-review:not([hidden])) .chat-stream{padding-block:8px}
+  .chat-panel:has(>#chat-review:not([hidden])) .chat-result{padding-block:4px}
+  .chat-panel:has(>#chat-review:not([hidden])) .chat-composer{padding-block:6px;align-items:center}
+  .chat-panel:has(>#chat-review:not([hidden])) .chat-composer textarea{height:44px}
+}
 .library-bar,.library-search{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .library-bar{justify-content:space-between;margin-bottom:16px}
 .library-types,.video-scopes{margin:0;min-width:200px}

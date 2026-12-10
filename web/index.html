@@ -122,7 +122,11 @@
       <div class="panel chat-panel">
         <header class="chat-head"><div><button class="text-btn" data-do="nav" data-page="jobs"><i data-icon="left"></i>任务与导出</button><h2 id="chat-title">创作对话</h2></div><span class="status-pill" id="chat-state" role="status"></span></header>
         <div class="chat-stream" id="chat-stream" role="log" aria-label="对话记录"></div>
-        <div id="chat-permissions"></div>
+        <section id="chat-review" aria-labelledby="chat-review-title" hidden>
+          <header class="chat-review-bar"><h3 id="chat-review-title">交互问答</h3><button type="button" class="button subtle" id="chat-review-size" aria-expanded="false" aria-controls="chat-permissions">放大</button></header>
+          <div id="chat-permissions"></div>
+          <p id="chat-review-error" role="alert" hidden></p>
+        </section>
         <div id="chat-result" class="chat-result" hidden></div>
         <form id="chat-form" class="chat-composer"><textarea id="chat-input" aria-label="对话消息" rows="2" maxlength="20000" placeholder="输入你的要求或补充说明…"></textarea><div class="form-actions"><button type="button" id="chat-stop" class="button light" hidden>停止回复</button><button class="button accent" id="chat-send" type="submit">发送</button></div></form>
       </div>
@@ -130,6 +134,7 @@
     <section id="settings-view" class="wide-view" hidden></section>
   </main>
   <dialog id="dialog"><div id="dialog-body"></div></dialog>
+  <dialog id="chat-review-dialog" aria-labelledby="chat-review-title"></dialog>
   <div id="toast" class="toast" role="status"></div>
   <noscript>请启用 JavaScript 以打开工作台。</noscript>
 </body>

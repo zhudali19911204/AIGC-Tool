@@ -6,6 +6,8 @@ const choices = {proceed_once:"允许一次", cancel:"拒绝", proceed_always:"�
 
 export function createChat(api, esc, report, onRemoved, updateHeader) {
   const input = $("#chat-input"), stream = $("#chat-stream"), permissions = $("#chat-permissions");
+  const review = $("#chat-review"), dialog = $("#chat-review-dialog"), sizeButton = $("#chat-review-size");
+  const reviewError = $("#chat-review-error");
   let job = null, state = null, timer = null, polling = false, posting = false;
   let permissionKey = "", messageKey = "", epoch = 0, changes = 0;
   const drafts = new Map();
@@ -20,12 +22,68 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
     $("#chat-stop").disabled = posting || state?.phase === "stopping";
   }
 
-  function question(q, i) {
+  function resizeReview(large) {
+    if (large === dialog.open) return;
+    const scrollTop = permissions.scrollTop;
+    if (large) {
+      dialog.append(review);
+      dialog.showModal();
+    } else {
+      dialog.close();
+      stream.after(review);
+    }
+    sizeButton.textContent = large ? "收起" : "放大";
+    sizeButton.setAttribute("aria-expanded", String(large));
+    permissions.scrollTop = scrollTop;
+    if (!review.hidden) sizeButton.focus({preventScroll:true});
+  }
+  sizeButton.addEventListener("click", () => resizeReview(!dialog.open));
+  dialog.addEventListener("cancel", event => { event.preventDefault(); resizeReview(false); });
+
+  function showReviewError(text = "") {
+    reviewError.textContent = text;
+    reviewError.hidden = !text;
+  }
+
+  function question(q, i, requestId) {
     const options = (q.options || []).map(o => {
       const label = typeof o === "string" ? o : o.label;
-      return `<label><input type="${q.multiSelect ? "checkbox" : "radio"}" name="q${i}" value="${esc(label)}"> ${esc(label)}</label>`;
+      const description = o.description ? `<small>${esc(o.description)}</small>` : "";
+      return `<label><input type="${q.multiSelect ? "checkbox" : "radio"}" name="q-${esc(requestId)}-${i}" value="${esc(label)}"><span>${esc(label)}${description}</span></label>`;
     }).join("");
-    return `<fieldset data-question="${i}"><legend>${esc(q.question || q.header)}</legend><div class="chat-options">${options}</div><input class="chat-answer" aria-label="填写回答" placeholder="填写回答"></fieldset>`;
+    return `<fieldset data-question="${i}"><legend>${esc(q.question || q.header)}</legend><div class="chat-options">${options}</div><textarea class="chat-answer" rows="2" maxlength="12000" aria-label="填写回答" placeholder="填写回答"></textarea></fieldset>`;
+  }
+
+  function renderRequests(items) {
+    const wasFocused = review.contains(document.activeElement);
+    showReviewError();
+    review.hidden = !items.length;
+    if (review.hidden) {
+      resizeReview(false);
+      permissions.replaceChildren();
+      if (wasFocused && !input.closest("[hidden]")) input.focus({preventScroll:true});
+      return;
+    }
+    $("#chat-review-title").textContent = items.some(p => p.questions.length) ? "交互问答" : "操作确认";
+    const rows = new Map(Array.from(permissions.children, row => [row.dataset.permission, row]));
+    const ids = new Set(items.map(p => String(p.id)));
+    for (const [id, row] of rows) if (!ids.has(id)) row.remove();
+    items.forEach((p, index) => {
+      const id = String(p.id), row = rows.get(id) || document.createElement("section");
+      const signature = JSON.stringify(p);
+      if (row.requestSignature !== signature) {
+        row.dataset.permission = id;
+        row.className = "chat-request";
+        const questions = p.questions.map((q, i) => question(q, i, id)).join("");
+        const details = p.text ? `<pre>${esc(p.text)}</pre>` : "";
+        row.innerHTML = `<div class="chat-request-body"><strong>${esc(p.title)}</strong>${questions}${questions && details ? `<details><summary>工具详情</summary>${details}</details>` : details}</div>
+          <div class="form-actions chat-request-actions">${p.options.map((o, n) =>
+            `<button type="button" class="button ${o.kind === "allow_once" ? "accent" : "light"}" data-option="${n}">${esc(questions && o.kind === "allow_once" ? "提交回答" : choices[o.optionId] || o.name)}</button>`).join("")}</div>`;
+        row.requestSignature = signature;
+      }
+      const at = permissions.children[index];
+      if (row !== at) permissions.insertBefore(row, at || null);
+    });
   }
 
   function historyMessages(messages, title="开始创作任务", expanded=new Set()) {
@@ -41,27 +99,27 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
 
   function render(data) {
     state = data;
-    const key = JSON.stringify(data.messages);
+    const key = JSON.stringify(data.messages), requests = JSON.stringify(data.permissions);
+    const followEnd = (key !== messageKey || requests !== permissionKey) &&
+      (!messageKey || stream.scrollHeight - stream.clientHeight - stream.scrollTop < 80);
     if (messageKey !== key) {
-      const nearEnd = stream.scrollHeight - stream.clientHeight - stream.scrollTop < 80;
       const expanded = new Set([...stream.querySelectorAll("details[open]")].map(d => d.dataset.call));
       stream.innerHTML = historyMessages(data.messages,$("#chat-title").textContent,expanded);
-      if (nearEnd || !messageKey) stream.scrollTop = stream.scrollHeight;
       messageKey = key;
     }
-    const requests = JSON.stringify(data.permissions);
     if (permissionKey !== requests) {
-      permissions.innerHTML = data.permissions.map((p, index) => `<section class="chat-request" data-permission="${index}">
-        <strong>${esc(p.title)}</strong>${p.text ? `<pre>${esc(p.text)}</pre>` : ""}
-        ${p.questions.map(question).join("")}<div class="form-actions">${p.options.map((o, n) =>
-          `<button type="button" class="button ${o.kind === "allow_once" ? "accent" : "light"}" data-option="${n}">${esc(p.questions.length && o.kind === "allow_once" ? "提交回答" : choices[o.optionId] || o.name)}</button>`).join("")}</div></section>`).join("");
+      renderRequests(data.permissions);
       permissionKey = requests;
     }
+    if (followEnd) stream.scrollTop = stream.scrollHeight;
     controls();
   }
 
   function leave() {
     if (job) drafts.set(job.id, input.value);
+    review.hidden = true;
+    resizeReview(false);
+    showReviewError();
     clearInterval(timer);
     epoch++;
     job = state = null;
@@ -130,7 +188,10 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
       if (action === "messages" && input.value.trim() === body.text) input.value = "";
       render(data);
     } catch (error) {
-      if (current === epoch) report(error);
+      if (current === epoch) {
+        if (action === "decision" && !review.hidden) showReviewError(error.message || String(error));
+        else report(error);
+      }
     } finally {
       if (current === epoch) { posting = false; controls(); }
     }
@@ -152,16 +213,21 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
     const button = event.target.closest("[data-option]");
     if (!button || posting) return;
     const row = button.closest("[data-permission]");
-    const item = state?.permissions[Number(row.dataset.permission)];
+    const item = state?.permissions.find(p => String(p.id) === row.dataset.permission);
     if (!item) return;
     const option = item.options[Number(button.dataset.option)];
     const answers = {};
+    showReviewError();
     if (option.kind.startsWith("allow")) {
       for (const field of row.querySelectorAll("[data-question]")) {
         const values = [...field.querySelectorAll("input:checked")].map(el => el.value);
         const extra = field.querySelector(".chat-answer").value.trim();
         if (extra) values.push(extra);
-        if (!values.length) { report(Error("请先回答问题。")); return; }
+        if (!values.length) {
+          showReviewError("请先回答问题。");
+          field.querySelector("input,textarea").focus();
+          return;
+        }
         answers[field.dataset.question] = values.join(", ");
       }
     }
