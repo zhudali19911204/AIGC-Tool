@@ -1,5 +1,6 @@
 import {voiceOptions} from "./casting.js";
 import {sheetPreview} from "./scene-grid.js";
+import {videoProfile} from "./video-models.js";
 
 export const assetCategories = {character:"人物", scene:"场景", prop:"道具"};
 const sizes = {"1024*1536":"竖幅 · 1024 × 1536", "1536*1024":"横幅 · 1536 × 1024", "1024*1024":"方形 · 1024 × 1024"};
@@ -167,7 +168,9 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(!el.isConnected||el.closest("[hidden]")||(!form&&(project()?.id!==p.id||shot()?.id!==s.id)))return;
     const original=form?form.savedBrief.briefAssetIds:s.assetIds;
     const available=ids.filter(id=>{const a=byId(id);return a&&(!a.archived||original.includes(id));});
-    picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max:form||s.packReferences?null:(s.reference?9:10)};
+    const max=form||s.packReferences?null:Math.max(videoProfile(cfg()).maxImages,videoProfile(cfg(),s.segmentModel).maxImages,
+      (s.assetIds||[]).length+Number(!!s.reference))-Number(!!s.reference);
+    picker = {form,pid:p?.id,sid:s?.id,revision:p?.revision,ids:available,original,max};
     const missing=available.length!==ids.length?'<p class="hint">部分素材已被移除或归档，请核对本次选择。</p>':"";
     const imports=form?`<div class="picker-imports">${button("asset-picker-all","全选当前结果","subtle","check")}${Object.entries(assetCategories).map(([k,v])=>
       button("asset-picker-import","导入"+v+"图","subtle","plus",`data-category="${k}"`)).join("")}
@@ -315,7 +318,7 @@ export function createLibrary({api, esc, url, button, field, modal, close, toast
     if(el.id==="picker-category")pickerGrid();
     if(el.id==="picker-file")importForBrief(el).catch(fail);
     if(el.matches("#picker-grid input")){
-      if(el.checked && picker.max!==null && picker.ids.length>=picker.max){el.checked=false;fail(Error("加上镜头参考图，每镜最多可选 10 张。"));return}
+      if(el.checked && picker.max!==null && picker.ids.length>=picker.max){el.checked=false;fail(Error(`当前镜头最多可选 ${picker.max} 张资产图。`));return}
       picker.ids=picker.ids.filter(id=>id!==el.value);
       if(el.checked)picker.ids.push(el.value);
       updatePickerCount();

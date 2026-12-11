@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import history
+from .wan_tool import VIDEO_MODELS
 
 
 RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
@@ -80,7 +81,7 @@ def edit_shot(shot, fields):
         if key in fields:
             shot[key] = string(fields[key], 120 if key == "title" else 12000)
     if "duration" in fields:
-        shot["duration"] = seconds(fields["duration"], 1)
+        shot["duration"] = seconds(fields["duration"], 1, max(p["maxDuration"] for p in VIDEO_MODELS.values()))
     if not shot.get("title"):
         raise Problem("请填写镜头名称。")
     return shot

@@ -1,5 +1,6 @@
 import {mountCasting} from "./casting.js";
 import {assetCategories} from "./assets.js";
+import {videoCatalog, videoOptions, videoProfile} from "./video-models.js";
 
 const $ = selector => document.querySelector(selector);
 const draftKey = "studio-quick-film-v1";
@@ -19,6 +20,7 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
   function changed() {
     delete draft.requestId;
     delete draft.submittedCast;
+    delete draft.submittedModel;
     delete draft.job;
     save();
   }
@@ -44,11 +46,12 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
     const shared = new Set(roles.filter(r=>!r.assetId).map(r=>r.voice));
     const separate = new Set(roles.map(r=>r.voice).filter(v=>!shared.has(v)));
     const slots = 5 - shared.size;
-    const parts = Math.max(Math.ceil(time / 30), Math.ceil(draft.assetIds.length / 10), Math.ceil(separate.size / Math.max(1,slots)));
+    const profile=videoProfile(cfg(),draft.submittedModel||form.elements.videoModel.value);
+    const parts = Math.max(Math.ceil(time / profile.maxDuration), Math.ceil(draft.assetIds.length / profile.maxImages), Math.ceil(separate.size / Math.max(1,slots)));
     const voiceIssue = slots<0 || (!slots&&separate.size) ? "画外音占满了每段的音色参考位，请减少指定音色。" :
       (valid&&parts*2>time ? `这些素材至少需要 ${parts} 个片段，请将时长增加到 ${parts*2} 秒或减少素材。` : "");
     $("#quick-estimate").textContent = draft.job ? "打开本次制作可查看片段进度。" : voiceIssue ||
-      (valid ? `${parts} 个片段 · ${parts} 次万相视频生成 · AI 规划段内分镜后合成 MP4` : "请选择 2 至 600 秒的整数时长。");
+      (valid ? `${parts} 个片段 · ${parts} 次 ${profile.label} 视频生成 · AI 规划段内分镜后合成 MP4` : "请选择 2 至 600 秒的整数时长。");
     $("#quick-count").textContent = `已选 ${draft.assetIds.length} 张`;
     $("#quick-start-label").textContent = draft.job ? "打开本次制作" : "一键生成完整视频";
     $('[data-do="quick-again"]').hidden = !draft.job;
@@ -58,6 +61,9 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
   }
 
   function materials() {
+    const models=form.elements.videoModel;
+    models.innerHTML=`<option value="">跟随套餐设置（${esc(videoProfile(cfg()).label)}）</option>`+videoOptions(cfg(),draft.videoModel,esc);
+    models.value=draft.videoModel in videoCatalog(cfg())?draft.videoModel:"";
     $("#quick-groups").innerHTML = Object.entries(assetCategories).map(([type, label]) => {
       const selected = draft.assetIds.map(id=>images.find(a=>a.id===id)).filter(a=>a?.category===type);
       const cards = selected.map(a => `<figure class="quick-asset">${picture(a)}<figcaption>${esc(a.name)}</figcaption>
@@ -132,6 +138,9 @@ export function createQuickFilm({api, esc, url, button, modal, close, fail, cfg,
     if (!form.reportValidity() || !draft.assetIds.length) return;
     const values = Object.fromEntries(new FormData(form));
     const cast=draft.requestId?(draft.submittedCast||[]):readCast();
+    if(!draft.requestId)draft.submittedModel=values.videoModel||cfg().videoModel;
+    if(draft.submittedModel)values.videoModel=draft.submittedModel;
+    else delete values.videoModel; // A retry preserves the request identity of drafts created before model selection.
     draft.submittedCast=cast;
     draft.requestId ||= crypto.randomUUID().replaceAll("-","");
     save();

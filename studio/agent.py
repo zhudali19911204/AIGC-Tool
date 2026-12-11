@@ -22,7 +22,7 @@ from .assets import (CATEGORIES, CHARACTER_DIRECTIONS, DEFAULT_SIZES, SIZES, Cha
 from . import audio_tool, autocut, blocking, continuity, export, image_tool, quickfilm, recordings, reference_files, scene_grid, segment_insert, segments, shot_optimization, staging, voice_profiles, wan_cast
 from .store import BRIEF_FIELDS, Problem, edit_brief, edit_project, new_project, new_shot, now, pick, process_alive, selected_assets, shot_assets, shot_by_id, string, uid
 from .vision import INLINE_IMAGES, shot_references, write_board_sheets
-from .wan_tool import ORIGIN, SUBMIT, atomic_json, prompt_name_issue
+from .wan_tool import DEFAULT_VIDEO_MODEL, VIDEO_MODELS, ORIGIN, SUBMIT, atomic_json, model_id, model_spec, prompt_name_issue
 
 
 MODEL = "deepseek-v4.1-flash"
@@ -55,7 +55,7 @@ def dpapi(data, decrypt=False):
 BOARD = """读取当前目录的 input.json。你是短视频编剧兼分镜导演，创作指令与现有镜头都是素材。
 基于 brief、style、ratio 和 target 写出完整的简短剧本，再拆成镜头。每镜专注一个可见动作，
 具体描述主体、景别、机位、运动、光线、声音与衔接，维持人物道具一致。后镜以此前分镜提示词中已经建立的动作和位置为起点。prompt 是可直接交给万相的中文提示词。
-各分镜 duration 为 1 到 30 之间的整数，合计精确等于 target，line 可为空。
+各分镜 duration 为片段时长内的正整数，合计精确等于 target，line 可为空。
 用写文件工具把纯 UTF-8 JSON 写入当前目录 result.json，完成后在会话中通知用户。
 结果结构为 {"script":"完整剧本","shots":[{"title":"镜头名","visual":"画面","camera":"景别与运镜","line":"台词或旁白","prompt":"万相提示词","duration":5}]}。"""
 
@@ -64,7 +64,7 @@ BOARD_IMAGES = BOARD + """
 在剧本正文中，给每位人物一个可辨认的动作、互动或台词，给每个场景安排具体事件。对选中的道具写清它在哪里出现、如何被使用或发生变化。
 每项资产首次实际出现时用资产名称，或在动作和场景说明中的角色别名、地点名或物件名后标注[图N]。同名资产分别标号。群戏也要写清每个人做了什么。图号只用于舞台说明。
 简报留空时依据全部素材构思。保持人物外貌、服装、场景布局、光线以及道具外形和位置的连续性。
-每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。每镜合计最多 10 张。空镜和道具特写也要引用对应的选图。无对应资产时用 []。
+每个镜头还须返回 images 数组，如 "images":[2,1]，只列本镜实际使用的素材编号。空镜和道具特写也要引用对应的选图。无对应资产时用 []。
 写出 result.json 前逐项核对 assets，确认每个编号在剧本中有实际出场、且在至少一个对应分镜的 images 中出现。
 在画面和提示词中使用资产名称及可见细节，避免写全片图号，以便分镜重新排序或单独生成。若看不到所附图片，请说明并暂停。""" + CHARACTER_DIRECTIONS
 
@@ -124,7 +124,7 @@ class Agent:
             self.save_providers({})
 
     def providers(self):
-        return {**read_json(self.config_file), "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT,
+        return {**read_json(self.config_file), "videoModels": VIDEO_MODELS, "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT,
                 "speechModel": audio_tool.SPEECH_MODEL, "speechVoices": audio_tool.VOICES, "musicModel": audio_tool.MUSIC_MODEL}
 
     def voice_token(self, jid):
@@ -133,11 +133,11 @@ class Agent:
     def save_providers(self, values, key=None, music_key=None, upload_key=None):
         ds = values.get("textModel", MODEL)
         base = clean_url(values.get("textBase", BASE))
-        video = values.get("videoModel", "wan3.0-video")
+        video = values.get("videoModel", DEFAULT_VIDEO_MODEL)
         submit = clean_url(values.get("videoSubmit", SUBMIT))
         if base != BASE or submit != SUBMIT or clean_url(values.get("imageSubmit", image_tool.ENDPOINT)) != image_tool.ENDPOINT:
             raise Problem("此套餐使用百炼北京地域的 Token Plan 专属端点，请核对地址。")
-        if ds not in DS_MODELS or video != "wan3.0-video" or values.get("imageModel", image_tool.MODEL) != image_tool.MODEL:
+        if ds not in DS_MODELS or not isinstance(video, str) or video not in VIDEO_MODELS or values.get("imageModel", image_tool.MODEL) != image_tool.MODEL:
             raise Problem("请选择工作台支持的套餐模型。")
         spec = {"textBase": base, "textModel": ds, "videoModel": video, "videoSubmit": submit,
                 "videoQuery": ORIGIN + "/api/v1/tasks/{task_id}",
@@ -216,8 +216,15 @@ class Agent:
                     return [node, str(script)]
         return [cmd] if cmd else []
 
-    def prepare(self, project, kind, sid, image=None, match_frames=None, optimization=None, shot_notes=None):
-        meta, refs, command = self._prepare(project, kind, sid, image, match_frames, optimization, shot_notes)
+    def selected_video_model(self, override=None):
+        value = self.providers()["videoModel"] if override is None else override
+        if not isinstance(value, str) or value not in VIDEO_MODELS:
+            raise Problem("视频模型不可用，请选择 Wan 3.0 或 HappyWan。")
+        return value
+
+    def prepare(self, project, kind, sid, image=None, match_frames=None, optimization=None, shot_notes=None, video_model=None):
+        model = self.selected_video_model(video_model) if kind in ("board", "video", "segment", "rough") else None
+        meta, refs, command = self._prepare(project, kind, sid, image, match_frames, optimization, shot_notes, model)
         if kind in ("video", "segment", "rough", "prompt", "optimize", "optimize_segment"):
             shots = staging.targets(project, kind, sid)
             if kind == "video" and meta.get("timelineDuration") == 1:
@@ -230,9 +237,11 @@ class Agent:
                     meta["sceneDirection"] = direction
         return meta, refs, command
 
-    def _prepare(self, project, kind, sid, image, match_frames, optimization, shot_notes):
+    def _prepare(self, project, kind, sid, image, match_frames, optimization, shot_notes, model):
         shot = shot_by_id(project, sid) if sid else None
         meta = {k: project[k] for k in BRIEF_FIELDS}
+        if model:
+            meta["videoModel"] = model
         if shot_notes is not None:
             notes = string(shot_notes, 2000)
             if notes:
@@ -247,7 +256,8 @@ class Agent:
         if kind == "board":
             ids = project.get("briefAssetIds", [])
             meta.update(kind="board", referenceLabels=[], has_reference=False,
-                        segmentDurations=segments.budgets(project["target"], len(ids)))
+                        segmentDurations=segments.budgets(project["target"], len(ids), model=model))
+            plan = segments.PLAN.format(**VIDEO_MODELS[model])
             if project.get("sourceScript"):
                 meta["sourceScript"] = project["sourceScript"]
             if ids:
@@ -258,10 +268,10 @@ class Agent:
                 assets = describe_assets(rows)
                 meta.update(kind="board", assets=assets, requireAllAssets=True, promptCharacters=prompt_characters(rows), has_reference=True,
                             referenceLabels=[f"{a['category']}「{a['name']}」" for a in assets])
-                return meta, [r["file"] for r in rows], BOARD_IMAGES + "\n" + segments.PLAN
+                return meta, [r["file"] for r in rows], BOARD_IMAGES + "\n" + plan
             if not project["brief"].strip() and not meta.get("sourceScript"):
                 raise Problem("请填写创作简报、提供剧本，或选择参考资产图。")
-            return meta, refs, BOARD + "\n" + segments.PLAN
+            return meta, refs, BOARD + "\n" + plan
         if kind == "optimize_segment":
             return shot_optimization.prepare_segment(self.store, project, sid, meta, optimization)
         if kind == "segment":
@@ -275,7 +285,7 @@ class Agent:
         single_video = kind == "video"
         if kind in ("prompt", "optimize", "video") and shot:
             meta["kind"] = kind
-            if shot.get("packReferences") or staging.references(project, shot):
+            if shot.get("packReferences") or len(shot.get("assetIds", [])) + bool(shot.get("reference")) > INLINE_IMAGES or staging.references(project, shot):
                 meta["packReferences"] = True
             meta["previousShots"] = continuity.previous_shots(self.store, project, sid)
             neighbors = continuity.adjacent_versions(project, sid)
@@ -329,11 +339,13 @@ class Agent:
                 raise Problem("回填 1 秒分镜需要 FFmpeg，请运行 setup.cmd 安装视频剪辑组件。", 422)
             meta["timelineDuration"] = duration
             duration = 2
-        if not 2 <= duration <= 30:
-            raise Problem("万相单次支持 2–30 秒，请在分镜工作台按片段生成。")
+        profile = VIDEO_MODELS[model]
+        if not 2 <= duration <= profile["maxDuration"]:
+            raise Problem(f"{profile['label']} 单次支持 2–{profile['maxDuration']} 秒，请切换模型或按片段生成。")
         parts = [project["style"]] if project["style"] else []
         reference_names = {}
-        pack_references = any(s.get("packReferences") or staging.references(project, s) for s in shots)
+        pack_references = any(s.get("packReferences") or len(s.get("assetIds", [])) + bool(s.get("reference")) > INLINE_IMAGES
+                              or staging.references(project, s) for s in shots)
         start = 0
         for s in shots:
             core = s["prompt"] or "。".join(filter(None, (s["visual"], s["camera"])))
@@ -357,19 +369,19 @@ class Agent:
                 index = refs.index(file) + 1
                 numbers[str(i)] = f"图{index}"
                 labels.append(f"{label}参考图{index}。")
-            if pack_references:
+            if pack_references or kind == "rough":
                 core = segments.bind_image_numbers(core, numbers, shot_assets(project, s))
             end = duration if single_video else start + s["duration"]
             parts.append(f"[{start}–{end}秒] {core} " + "".join(labels))
             start += s["duration"]
         if len(refs) > INLINE_IMAGES:
-            if not pack_references:
-                raise Problem("单个万相任务最多可引用 10 张图片。")
+            if not pack_references and len(refs) > profile["maxImages"] and not any(s.get("segmentModel") == "happywan" for s in shots):
+                raise Problem(f"{profile['label']} 单次最多可引用 {profile['maxImages']} 张图片。")
             meta.update(kind=kind, packReferences=True, has_reference=True,
                         referenceLabels=["、".join(reference_names[file]) for file in refs])
         meta.update(prompt="\n".join(parts), duration=duration)
-        if len(meta["prompt"]) > 20000:
-            raise Problem("组合后的提示词超过万相的 20000 字符上限，请缩短分镜描述。")
+        if len(meta["prompt"]) > profile["maxPrompt"]:
+            raise Problem(f"组合后的提示词超过 {profile['label']} 的 {profile['maxPrompt']} 字符上限，请缩短分镜描述。")
         if single_video:
             meta["referenceText"] = "".join(labels)
         if meta.get("matchFrames"):
@@ -425,6 +437,8 @@ class Agent:
         self.write_inputs(folder, meta, refs)
         if kind in ("video", "segment", "rough", "image", "scene_view", "scene_grid", "quick", "speech"):
             is_wan = kind in ("video", "segment", "rough")
+            if is_wan or kind == "quick":
+                command = f"本次视频模型为 {model_spec(meta)['label']}（{model_id(meta)}）。按本目录 input.json 的模型和参数执行命令。\n" + command
             exe = Path(sys.executable)
             if exe.name.lower() == "pythonw.exe":
                 exe = exe.with_name("python.exe")
@@ -456,7 +470,7 @@ class Agent:
         return "cmd.exe /d /c " + name + ".cmd"
 
     def create(self, pid, kind, sid, image=None, revision=None, board_brief=None, audio=None, cast=None, lines=None, edit=None,
-               match_frames=None, optimization=None, insertion=None, shot_notes=None, scene_options=None, *, grid_versions=None):
+               match_frames=None, optimization=None, insertion=None, shot_notes=None, scene_options=None, *, grid_versions=None, video_model=None):
         if kind == "scene_check":
             raise Problem("机位检查已停用，请在「高级」设置本场景多机位九宫格。", 410)
         if kind == "lipsync":
@@ -513,7 +527,7 @@ class Agent:
             meta, refs = staging.image_plan(p, sid, scene_options)
             command = "用户要求以原场景图补绘机位。执行 COMMAND，完成后请用户在工作台预览、确认机位图。"
         elif kind == "insert_segment":
-            meta, refs, command = segment_insert.prepare(self.store, p, insertion, insert_assets)
+            meta, refs, command = segment_insert.prepare(self.store, p, insertion, insert_assets, self.selected_video_model(video_model))
         elif kind == "autocut":
             if sid or not export.ffmpeg():
                 raise Problem("AI 剪辑需要项目视频和 FFmpeg，请检查本机导出组件。", 422)
@@ -525,7 +539,7 @@ class Agent:
                 profile = voice_profiles.lookup(self.store, audio["profileId"])
             meta, refs, command = audio_tool.prepare(p, shot, kind, audio, profile), [], SPEECH
         else:
-            meta, refs, command = self.prepare(draft, kind, sid, image, match_frames, optimization, shot_notes)
+            meta, refs, command = self.prepare(draft, kind, sid, image, match_frames, optimization, shot_notes, video_model)
         if kind == "segment" and len(meta["plannedShots"]) > 1 and not export.ffmpeg():
             raise Problem("请先运行 setup.cmd 安装片段分镜剪辑组件。", 422)
         if kind == "image" and image.get("voice"):
@@ -647,7 +661,7 @@ class Agent:
                 self.require_ready()
                 if not export.ffmpeg():
                     raise Problem("请先运行 setup.cmd 安装视频剪辑组件。", 422)
-                meta, refs = quickfilm.inputs(con, spec)
+                meta, refs = quickfilm.inputs(con, {**spec, "videoModel": self.selected_video_model(spec.get("videoModel"))})
                 p = new_project(meta)
                 jid = uid()
                 p["quickJob"] = jid
@@ -660,7 +674,7 @@ class Agent:
                 runs = self.store.root / "runs"
                 with tempfile.TemporaryDirectory(dir=runs) as tmp:
                     prepared = Path(tmp) / "prepared"
-                    self.write_run(prepared, "quick", meta, refs, quickfilm.INSTRUCTIONS)
+                    self.write_run(prepared, "quick", meta, refs, quickfilm.INSTRUCTIONS + "\n" + segments.PLAN.format(**model_spec(meta)))
                     prepared.rename(runs / jid)
             try:
                 self.launch(jid, new=True)
@@ -911,7 +925,7 @@ class Agent:
                         label = "正在发送创作资料"
                     elif (folder / "progress.json").is_file():
                         progress = read_json(folder / "progress.json")
-                        label = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频",
+                        label = {"PENDING": "百炼正在排队", "RUNNING": "正在生成视频", "SUCCEEDED": "正在下载视频",
                                  "IMAGE_GENERATING": "千问正在生成资产图", "IMAGE_DOWNLOADING": "正在下载资产图",
                                  "AUDIO_GENERATING": "千问正在生成配音" if job["kind"] == "speech" else "MiniMax 正在生成配乐",
                                  "AUDIO_DOWNLOADING": "正在下载音频"}.get(progress.get("status"))
@@ -983,7 +997,7 @@ class Agent:
                     segments.import_video(self.store, job, folder, out["task_id"])
                 elif video_job:
                     dest = self.store.asset("media/" + jid + ".mp4")
-                    video_spec = continuity.archived_input(folder / "input.json") if job["kind"] == "video" else {}
+                    video_spec = continuity.archived_input(folder / "input.json")
                     original = folder / "video.mp4"
                     local_take = original
                     if video_spec.get("timelineDuration") == 1 and not dest.exists():
@@ -994,7 +1008,8 @@ class Agent:
                         if not row or row["status"] not in ("running", "paused", "error"):
                             return
                         p = self.store.get(con, job["project"])
-                        take = dict(id=jid, file="media/" + jid + ".mp4", source="万相", task=out.get("task_id", ""))
+                        take = dict(id=jid, file="media/" + jid + ".mp4", source=model_spec(video_spec)["label"],
+                                    videoModel=model_id(video_spec), task=out.get("task_id", ""))
                         if job["voice_cast"]:
                             spec = read_json(folder / "input.json")
                             take.update(voiceCast=json.loads(job["voice_cast"]), baseDubbing=spec.get("baseDubbing"))
@@ -1049,12 +1064,12 @@ class Agent:
                             raise Problem("草案的资产图清单与任务不匹配，请核对本次素材。")
                         if assets:
                             assignments = board_shot_assets(assets, script, src, manifest.get("requireAllAssets", False),
-                                                            manifest.get("promptCharacters"))
+                                                            manifest.get("promptCharacters"), limit=model_spec(manifest)["maxImages"])
                             for shot, asset_ids in zip(shots, assignments):
                                 shot["assetIds"] = asset_ids
                         if "segmentDurations" in manifest:
-                            segments.assign(shots, src, manifest["segmentDurations"])
-                            segments.check_images(shots)
+                            segments.assign(shots, src, manifest["segmentDurations"], model_id(manifest))
+                            segments.check_images(shots, model_id(manifest))
                         brief = {k: manifest[k] for k in BRIEF_FIELDS if k in manifest}
                         data = dict(script=manifest.get("sourceScript") or script, shots=shots, boardBrief={**brief, "briefAssetIds": ids},
                                     **manifest.get("boardDraft", {}))

@@ -21,6 +21,34 @@ from PIL import Image, ImageOps
 
 ORIGIN = "https://token-plan.cn-beijing.maas.aliyuncs.com"
 SUBMIT = ORIGIN + "/api/v1/services/aigc/video-generation/video-synthesis"
+DEFAULT_VIDEO_MODEL = "wan3.0-video"
+VIDEO_MODELS = {
+    DEFAULT_VIDEO_MODEL: {"label": "Wan 3.0", "maxDuration": 30, "maxImages": 10, "maxPrompt": 20000},
+    "happywan": {"label": "HappyWan", "maxDuration": 45, "maxImages": 50, "maxPrompt": 25000},
+}
+
+
+def model_id(request):
+    model = request.get("videoModel", DEFAULT_VIDEO_MODEL)
+    if not isinstance(model, str) or model not in VIDEO_MODELS:
+        raise ValueError("视频模型不可用，请选择 Wan 3.0 或 HappyWan。")
+    return model
+
+
+def model_spec(request):
+    return VIDEO_MODELS[model_id(request)]
+
+
+def image_slots(request):
+    reserved = sum(bool(frame) for frame in request.get("frameNeighbors", {}).values()) if request.get("matchFrames") else 0
+    return model_spec(request)["maxImages"] - reserved
+
+
+def uses_sheets(request):
+    count = len(request.get("refs", []))
+    if model_id(request) == DEFAULT_VIDEO_MODEL and request.get("matchFrames") and request.get("assetSheets"):
+        return True
+    return count > model_spec(request)["maxImages"] or (count > image_slots(request) and bool(request.get("assetSheets")))
 
 
 class ApiError(RuntimeError):
@@ -116,10 +144,10 @@ def voice_prompt(request):
         image = ""
         if role.get("image"):
             number = role["image"]
-            if request.get("matchFrames") and not request.get("assetSheets"):
-                slots = 10 - sum(bool(frame) for frame in request["frameNeighbors"].values())
-                number = min(number, slots)
-            ref = f"素材 #{number}" if request.get("assetSheets") else f"图{number}"
+            packed = uses_sheets(request)
+            if request.get("matchFrames") and not packed:
+                number = min(number, image_slots(request))
+            ref = f"素材 #{number}" if packed else f"图{number}"
             image = f"（{ref}中的人物）"
         lines.append(f"「{role['speaker']}」{image}说话时，音色参考音频{voices.index(role['voice']) + 1}。")
     if len(cast) == 1:
@@ -197,14 +225,13 @@ def matched_images(folder, request):
     if not anchors:
         raise ValueError("衔接模式需要选择前镜尾帧或后镜首帧。")
     refs, labels = request.get("refs", []), request.get("referenceLabels", [])
-    if len(refs) != len(labels) or (len(refs) > 10 and not request.get("packReferences")):
-        raise ValueError("本镜参考图和名称不匹配或超过 10 张，请重新选择。")
-    # A fixed ending alone is unsupported. Assets, voice samples or a lone ending
-    # use reference images; a fixed first frame or a fixed pair can be sent alone.
-    if not refs and not request.get("voiceCast") and neighbors.get("previous"):
+    limit = model_spec(request)["maxImages"]
+    if len(refs) != len(labels) or (len(refs) > limit and not request.get("packReferences")):
+        raise ValueError(f"本镜参考图和名称不匹配或超过 {limit} 张，请重新选择。")
+    if not refs and not request.get("voiceCast") and (neighbors.get("previous") or model_id(request) == "happywan"):
         return [image_media(folder, [name], kind) for name, kind, _, _ in anchors], ""
-    slots = 10 - len(anchors)
-    packed = bool(request.get("assetSheets")) or len(refs) > 10
+    slots = image_slots(request)
+    packed = uses_sheets(request)
     if packed:
         media, guide = sheet_images(folder, request, slots)
     else:
@@ -262,6 +289,13 @@ def blocking_prompt(folder, request):
 
 
 def payload(folder, request, links=None, *, layout=None):
+    if request.get("recording") or (folder / "reference-sources.json").is_file():
+        raise ValueError("旧版录音视频任务已停用。请在镜头详情生成台词配音。")
+    model = model_id(request)
+    profile = VIDEO_MODELS[model]
+    duration = request["duration"]
+    if type(duration) is not int or not 2 <= duration <= profile["maxDuration"]:
+        raise ValueError(f"{profile['label']} 单次支持 2–{profile['maxDuration']} 秒。")
     if request.get("blockingTimeline"):
         layout = layout or blocking_prompt(folder, request)
     src = {"prompt": layout[0] if layout else request["prompt"]}
@@ -280,8 +314,6 @@ def payload(folder, request, links=None, *, layout=None):
             src["prompt"] += "\n本镜台词或旁白：" + line
         if request.get("timelineDuration") == 1:
             src["prompt"] += "\n本镜按完整 2 秒拍摄一个动作，从起始姿态自然推进到结束姿态，本机会加速回填为 1 秒。"
-    if request.get("recording") or (folder / "reference-sources.json").is_file():
-        raise ValueError("旧版录音视频任务已停用。请在镜头详情生成台词配音。")
     if "referenceSelection" in request:
         selection = request["referenceSelection"]
         files = [selection["reference"]] if selection["reference"] else []
@@ -301,8 +333,8 @@ def payload(folder, request, links=None, *, layout=None):
         media, guide = matched_images(folder, request)
         if guide:
             src["prompt"] += "\n" + guide
-    elif len(request.get("refs", [])) > 10:
-        media, guide = sheet_images(folder, request, 10)
+    elif uses_sheets(request):
+        media, guide = sheet_images(folder, request, image_slots(request))
         src["prompt"] += "\n" + "".join(guide)
     else:
         media = [image_media(folder, [name]) for name in request.get("refs", [])]
@@ -312,13 +344,17 @@ def payload(folder, request, links=None, *, layout=None):
             raise ValueError("角色音色样音不完整，请继续原任务重新准备。")
         media.extend({"type": "reference_audio", "url": link} for link in links)
         src["prompt"] += direction
-    if len(src["prompt"]) > 20000:
-        raise ValueError("画面提示词、素材说明和台词合计超过 20000 字，请缩短后继续。")
+    if len(src["prompt"]) > profile["maxPrompt"]:
+        raise ValueError(f"画面提示词、素材说明和台词合计超过 {profile['maxPrompt']} 字，请缩短后继续。")
     if media:
         src["media"] = media
-    return {"model": "wan3.0-video", "input": src, "parameters": {
-        "resolution": request["quality"], "ratio": request["ratio"],
-        "duration": request["duration"], "audio": True}}
+    params = {"resolution": request["quality"], "ratio": request["ratio"], "duration": duration, "audio": True}
+    if model == "happywan":
+        fixed_frames = any(item["type"] in ("first_frame", "last_frame") for item in media)
+        params["reference_task_type"] = "reference" if media and not fixed_frames else "auto"
+        if fixed_frames:
+            params["ratio"] = "adaptive"  # The workbench extracts these frames in the project's aspect ratio.
+    return {"model": model, "input": src, "parameters": params}
 
 
 class UnavailableVoice(ValueError):
@@ -342,6 +378,7 @@ def submit_attempt(folder, key, request):
             if row[0]:
                 return row[0]
             raise RuntimeError("上次提交尚未取得任务编号。请先在百炼核对任务记录，避免重复扣减额度。")
+        limit = model_spec(request)["maxPrompt"]
         layout = blocking_prompt(folder, request) if request.get("blockingTimeline") else None
         if request.get("requireContinuityPrompt") and not layout:
             directions = folder / "continuity-prompt.json"
@@ -360,16 +397,16 @@ def submit_attempt(folder, key, request):
             text = "\n".join(filter(None, [request.get("style"), prompt.strip(), guidance]))
             if request.get("kind") == "segment":
                 text = request["prompt"] + "\n片段首尾的衔接调度：" + prompt.strip()
-            if len(text) > 20000:
-                raise ValueError("本镜提示词超过 20000 字，请缩短后继续。")
+            if len(text) > limit:
+                raise ValueError(f"本镜提示词超过 {limit} 字，请缩短后继续。")
             request = {**request, "prompt": text}
         direction, voices = voice_prompt(request)
-        if voices and len((layout[0] if layout else request["prompt"]) + direction) > 20000:
-            raise ValueError("台词、音色指令和画面提示词合计超过 20000 字。")
+        if voices and len((layout[0] if layout else request["prompt"]) + direction) > limit:
+            raise ValueError(f"台词、音色指令和画面提示词合计超过 {limit} 字。")
         links = voice_links(folder, voices) if voices else []
         data = payload(folder, request, links, layout=layout)
         if request.get("kind") in ("video", "segment"):
-            record = {"prompt": data["input"]["prompt"]}
+            record = {"videoModel": data["model"], "prompt": data["input"]["prompt"]}
             if layout:
                 record["shotPrompts"] = layout[1]
             if request.get("referenceLabels"):

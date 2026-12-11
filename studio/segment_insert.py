@@ -4,6 +4,7 @@ import re
 from . import continuity, segments
 from .assets import CHARACTER_DIRECTIONS, board_shot_assets, describe_assets, prompt_characters
 from .store import BRIEF_FIELDS, Problem, active_take, new_shot, seconds, string
+from .wan_tool import DEFAULT_VIDEO_MODEL, VIDEO_MODELS, model_id, model_spec
 
 
 COMMAND = """你是分镜导演。仅为指定的插入位置创作一个新片段。notes 是用户的追加要求，script 和 brief 是原项目资料。
@@ -32,11 +33,11 @@ def insertion_slot(groups, anchor, side):
     raise Problem("原插入位置已变更，请在分镜工作台重新选择片段。", 409)
 
 
-def prepare(store, project, options, assets):
+def prepare(store, project, options, assets, model=DEFAULT_VIDEO_MODEL):
     groups = segments.layout(project)
     anchor, side = options.get("anchor"), options.get("side")
     slot = insertion_slot(groups, anchor, side)
-    target = seconds(options.get("duration"), 2, segments.MAX_SECONDS)
+    target = seconds(options.get("duration"), 2, VIDEO_MODELS[model]["maxDuration"])
     notes = string(options.get("notes", ""), 4000)
     by_id = {s["id"]: (i, s, active_take(s)) for i, s in enumerate(project["shots"], 1)}
     adjacent, frames = {}, {}
@@ -55,6 +56,8 @@ def prepare(store, project, options, assets):
                 frames[edge] = dict(shot=shot["id"], take=take["id"], file=take["file"], number=number,
                                     title=shot["title"], duration=shot["duration"], version=shot["takes"].index(take)+1)
     meta = {k: project[k] for k in BRIEF_FIELDS}
+    if model != DEFAULT_VIDEO_MODEL:
+        meta["videoModel"] = model
     meta.update(kind="insert_segment", target=target, script=project["script"], notes=notes, adjacent=adjacent,
                 anchor=anchor, side=side, assets=describe_assets(assets), promptCharacters=prompt_characters(assets))
     # Absolute ordinals change when a different part of the timeline is edited.
@@ -90,9 +93,9 @@ def draft(meta, output):
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
                                                 for k in ("title", "visual", "camera", "prompt")):
             raise Problem(f"请补全新片段第 {i} 镜的名称、画面、运镜和万相提示词。")
-        seconds(item.get("duration"), 1, segments.MAX_SECONDS)
+        seconds(item.get("duration"), 1, model_spec(meta)["maxDuration"])
         shots.append(new_shot(item))
-    segments.assign(shots, raw, [meta["target"]])
+    segments.assign(shots, raw, [meta["target"]], model_id(meta))
     references = [{"images":s.get("images", []), "prompt":s["prompt"]} for s in raw]
     assignments = board_shot_assets(meta["assets"], script, references, bool(meta["assets"]), meta["promptCharacters"], limit=None)
     for shot, ids, item in zip(shots, assignments, raw):
@@ -108,7 +111,7 @@ def draft(meta, output):
 
 def apply(store, project, spec, proposal, assets):
     options = dict(anchor=spec["anchor"], side=spec["side"], duration=spec["target"], notes=spec["notes"])
-    current, _, _ = prepare(store, project, options, assets)
+    current, _, _ = prepare(store, project, options, assets, model_id(spec))
     if current["contextId"] != spec["contextId"]:
         raise Problem("插入位置、相邻分镜或创作资料已变更，请按当前位置重新生成追加草案。", 409)
     groups = segments.layout(project)

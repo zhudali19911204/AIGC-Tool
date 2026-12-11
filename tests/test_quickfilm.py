@@ -52,6 +52,23 @@ class QuickFilmTests(unittest.TestCase):
             {"title": f"镜头 {i+1}", "prompt": "小梅走入画面。", "line": f"祝福{i+1}",
              "segment":n, "duration":d, "images": [2,1] if i % 2 == 0 else [1]} for i,(n,d) in enumerate(schedule)]}
 
+    def test_happywan_quick_film_keeps_model_on_each_part_and_retry(self):
+        self.spec.update(target=82, videoModel="happywan")
+        job, calls = self.start()
+        self.assertEqual(calls, 1)
+        meta = quickfilm.read(self.root/"runs"/job["id"]/"input.json")
+        self.assertEqual(meta["segmentDurations"], [41,41])
+        raw = {"script":"小梅穿过庭院。", "shots":[
+            {"title":"庭院", "segment":n, "duration":41, "images":[1,2], "prompt":"小梅走进庭院。"} for n in (1,2)]}
+        project = quickfilm.storyboard(meta, raw, job["id"])
+        requests = quickfilm.requests_for(meta, project)
+        self.assertEqual([(r["videoModel"],r["duration"]) for r in requests], [("happywan",41)]*2)
+        self.agent.save_providers({"videoModel":"wan3.0-video"})
+        self.assertEqual(self.start(), (job,0))
+        self.spec.update(videoModel="wan3.0-video")
+        conflict = self.client.post("/api/quick-films",headers=self.headers,json=self.spec)
+        self.assertEqual(conflict.status_code,409)
+
     def test_isolated_start_upload_references_and_retries(self):
         self.assertEqual(self.client.post("/api/quick-films", json=self.spec).status_code, 403)
         original = self.store.list_projects()[0]["id"]

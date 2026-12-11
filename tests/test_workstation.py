@@ -8,11 +8,13 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 from app import create_app
 from studio.agent import BASE
 from studio.chat import Conversation
 from studio.store import Problem
-from studio.wan_tool import ApiError, SUBMIT, download, submit_once
+from studio.wan_tool import ApiError, SUBMIT, download, payload, submit_once
 
 
 class WorkstationTests(unittest.TestCase):
@@ -86,6 +88,58 @@ class WorkstationTests(unittest.TestCase):
             self.assertEqual(remote.call_count, 1)
             self.assertEqual(remote.call_args.args[2]["parameters"]["duration"],20)
             self.assertEqual(remote.call_args.args[2]["model"],"wan3.0-video")
+
+    def test_video_model_default_override_and_resume(self):
+        config = self.client.post("/api/settings", headers=self.headers, json={"videoModel":"happywan"})
+        self.assertEqual(config.json["videoModel"], "happywan")
+        self.assertEqual(set(config.json["videoModels"]), {"happywan", "wan3.0-video"})
+        self.assertEqual(create_app(self.root).extensions["studio"][1].providers()["videoModel"], "happywan")
+        project = self.store.read(self.project)
+        sid = project["shots"][0]["id"]
+        with patch.object(self.agent, "require_ready"), patch.object(self.agent, "launch"):
+            for kind, override in (("rough",None), ("segment","wan3.0-video"), ("video",None)):
+                data = {"kind":kind, "shot":None if kind=="rough" else sid, "revision":project["revision"]}
+                if override:
+                    data["videoModel"] = override
+                result = self.client.post(f"/api/projects/{self.project}/jobs", headers=self.headers, json=data)
+                self.assertEqual(result.status_code, 201, result.json)
+                folder = self.root / "runs" / result.json["id"]
+                manifest = json.loads((folder/"input.json").read_text("utf8"))
+                self.assertEqual(manifest["videoModel"], override or "happywan")
+            for path, invalid in (("/api/settings", {"videoModel":"other"}),
+                                  (f"/api/projects/{self.project}/jobs", {**data,"videoModel":"other"})):
+                self.assertEqual(self.client.post(path, headers=self.headers, json=invalid).status_code, 400)
+        self.agent.save_providers({"videoModel":"wan3.0-video"})
+        with patch("studio.wan_tool.remote", return_value={"output":{"task_id":"happy-task"}}) as remote:
+            for _ in range(2):
+                self.assertEqual(submit_once(folder, "test", manifest), "happy-task")
+            remote.assert_called_once()
+            body = remote.call_args.args[2]
+            self.assertEqual((body["model"],body["parameters"]["reference_task_type"]), ("happywan","reference"))
+        manifest.pop("videoModel")
+        self.assertEqual(payload(folder, manifest)["model"], "wan3.0-video")
+
+    def test_happywan_reference_and_fixed_frame_requests(self):
+        for file in ("ref.jpg","next-frame.jpg","previous-frame.jpg"):
+            Image.new("RGB",(32,32),"navy").save(self.root / file)
+        plain = payload(self.root, dict(videoModel="happywan", prompt="日出", duration=3, quality="720P", ratio="9:16"))
+        self.assertNotIn("media", plain["input"])
+        self.assertEqual((plain["parameters"]["reference_task_type"],plain["parameters"]["ratio"]), ("auto","9:16"))
+        request = dict(videoModel="happywan", prompt="沿路前行", duration=45, quality="720P", ratio="9:16",
+                       matchFrames=True, frameNeighbors={"next": True})
+        fixed = payload(self.root, request)
+        self.assertEqual([m["type"] for m in fixed["input"]["media"]], ["last_frame"])
+        self.assertEqual(fixed["parameters"], dict(reference_task_type="auto", ratio="adaptive", duration=45, resolution="720P", audio=True))
+        fixed_pair = payload(self.root, {**request, "frameNeighbors":{"previous":True, "next":True}})
+        self.assertEqual([m["type"] for m in fixed_pair["input"]["media"]], ["first_frame","last_frame"])
+        request.update(kind="video", refs=["ref.jpg"]*49, referenceLabels=[str(i) for i in range(49)],
+                       voiceCast=[{"voice":"v","image":42,"speaker":"甲"}], assetSheets=[[1,2]])
+        mixed = payload(self.root, request, ["https://example.test/voice.wav"])
+        self.assertEqual([m["type"] for m in mixed["input"]["media"]], ["reference_image"]*50+["reference_audio"])
+        self.assertIn("图42", mixed["input"]["prompt"])
+        self.assertEqual((mixed["parameters"]["reference_task_type"], mixed["parameters"]["ratio"]), ("reference","9:16"))
+        with self.assertRaisesRegex(ValueError, "45"):
+            payload(self.root, {**request,"duration":46})
 
     def test_embedded_chat_permissions_cancel_and_history(self):
         sid = self.store.read(self.project)["shots"][0]["id"]

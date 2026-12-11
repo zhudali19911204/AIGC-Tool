@@ -74,6 +74,24 @@ class SegmentTests(unittest.TestCase):
         self.assertEqual([(g["duration"],len(g["shotIds"])) for g in project["segments"]], [(12,2),(19,2)])
         self.assertEqual(len(self.store.read(self.pid)["shots"]), 2)
 
+    def test_happywan_plan_keeps_45_second_segment_when_default_changes(self):
+        res = self.start("board", videoModel="happywan", boardBrief={"target":45, "useProjectScript":True})
+        self.assertEqual(res.status_code, 201, res.json)
+        jid = res.json["id"]
+        folder = self.store.root/"runs"/jid
+        self.assertEqual(json.loads((folder/"input.json").read_text("utf8"))["segmentDurations"], [45])
+        wan_tool.atomic_json(folder/"result.json", {"script":"两人会面", "shots":[
+            {"segment":1, "duration":n, "title":str(n), "prompt":"会面"} for n in (33,12)]})
+        self.assertEqual(self.client.get(self.api+"/jobs").json[0]["status"], "ready")
+        project = self.client.post(f"/api/jobs/{jid}/adopt", json={}, headers=self.headers).json
+        self.assertEqual([s["duration"] for s in project["segments"]], [45])
+        self.pid,self.api = project["id"], "/api/projects/"+project["id"]
+        sid = project["shots"][0]["id"]
+        self.assertEqual(self.start("segment", sid).status_code, 400)
+        self.assertEqual(self.start("segment", sid, videoModel="happywan").status_code, 201)
+        self.assertEqual(segments.budgets(45,50,model="happywan"),[45])
+        self.assertEqual(len(segments.budgets(45,51,model="happywan")),2)
+
     @unittest.skipUnless(export.ffmpeg(), "需要 FFmpeg")
     def test_one_wan_submission_for_the_whole_segment_and_atomic_clip_import(self):
         ids = []

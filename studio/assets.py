@@ -6,7 +6,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .store import Problem, now, pick, selected_assets, string
 from .voice_profiles import voice_name
-from .wan_tool import prompt_name_issue
+from .wan_tool import DEFAULT_VIDEO_MODEL, VIDEO_MODELS, prompt_name_issue
 
 
 CATEGORIES = {"character": "人物", "scene": "场景", "prop": "道具"}
@@ -67,10 +67,17 @@ def character_voice(con, category, value):
     return value
 
 
-def assign_assets(store, shot, ids):
-    limit = None if shot.get("packReferences") else SHOT_IMAGE_LIMIT
+def shot_image_limit(shot, default_model):
+    if shot.get("packReferences"):
+        return None
+    return max(VIDEO_MODELS[default_model]["maxImages"], VIDEO_MODELS[shot.get("segmentModel", DEFAULT_VIDEO_MODEL)]["maxImages"],
+               len(shot.get("assetIds", [])) + bool(shot.get("reference")))
+
+
+def assign_assets(store, shot, ids, default_model=DEFAULT_VIDEO_MODEL):
+    limit = shot_image_limit(shot, default_model)
     if limit is not None and isinstance(ids, list) and len(ids) + bool(shot["reference"]) > limit:
-        raise Problem("每个镜头最多使用 10 张参考图，包含单独上传的参考图。")
+        raise Problem(f"每个镜头最多使用 {limit} 张参考图，包含单独上传的参考图。")
     with store.db() as con:
         selected_assets(con, ids, shot.get("assetIds", []), max_count=limit)
     shot["assetIds"] = ids

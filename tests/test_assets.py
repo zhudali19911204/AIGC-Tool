@@ -510,3 +510,16 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(self.assign(self.shots[1]["id"], [ids[-1]]).status_code, 200)
         with self.assertRaisesRegex(Problem, "10"):
             self.agent.prepare(self.store.read(self.pid), "rough", None)
+        project = self.store.read(self.pid)
+        meta, refs, _ = self.agent.prepare(project, "rough", None, video_model="happywan")
+        folder = self.store.root / "happy-references"
+        folder.mkdir()
+        self.agent.write_inputs(folder, meta, refs)
+        self.assertIn("assetSheets", meta)
+        media = wan_tool.payload(folder, meta)["input"]["media"]
+        self.assertGreater(len(refs), 10)
+        self.assertEqual(len(media), len(refs))
+        for item, file in zip(media, refs):
+            self.assertEqual(base64.b64decode(item["url"].split(",")[1]), self.store.asset(file).read_bytes())
+        self.agent.save_providers({"videoModel":"happywan"})
+        self.assertEqual(self.assign(sid, ids).status_code, 200)

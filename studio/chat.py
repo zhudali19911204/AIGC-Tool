@@ -14,7 +14,7 @@ from .assets import board_shot_assets
 from .store import Problem
 from . import segment_insert, segments, shot_optimization, staging
 from .vision import pending_part, prompt_attachments, visual_turns
-from .wan_tool import atomic_json, prompt_name_issue
+from .wan_tool import atomic_json, model_id, model_spec, prompt_name_issue
 
 
 PROMPT_WRITE_TIMEOUT = 45
@@ -320,12 +320,12 @@ class Conversation:
                 if not isinstance(draft.get("script"), str) or not isinstance(shots, list) or not all(isinstance(s, dict) for s in shots):
                     return
                 assignments = (board_shot_assets(manifest["assets"], draft["script"], shots, require_all=True,
-                                                 characters=manifest.get("promptCharacters"))
+                                                 characters=manifest.get("promptCharacters"), limit=model_spec(manifest)["maxImages"])
                                if manifest.get("assets") else [[] for _ in shots])
                 if "segmentDurations" in manifest:
                     rows = [dict(duration=s.get("duration"), assetIds=ids) for s, ids in zip(shots, assignments)]
-                    segments.assign(rows, shots, manifest["segmentDurations"])
-                    segments.check_images(rows)
+                    segments.assign(rows, shots, manifest["segmentDurations"], model_id(manifest))
+                    segments.check_images(rows, model_id(manifest))
         except Problem as exc:
             if manifest["kind"] == "scene_check":
                 self._add("system", "正在请创作助手补全机位检查。")

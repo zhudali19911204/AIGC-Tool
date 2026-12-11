@@ -39,7 +39,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
 from studio import autocut, continuity, export, history, quickfilm, scene_grid, segments, shot_optimization, staging, video_library, voice_profiles, wan_cast
-from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference
+from studio.assets import add_asset, asset_fields, assign_assets, character_voice, save_reference, shot_image_limit
 from studio.agent import Agent
 from studio.chat import transcript
 from studio.store import (Problem, Store, active_take, edit_brief, edit_shot, new_project, new_shot,
@@ -362,7 +362,7 @@ def create_app(data_dir):
             if "voiceReference" in data:
                 raise Problem("此入口已停用。请在「生成配音」中添加音色样本。", 410)
             if "assetIds" in data:
-                assign_assets(store, s, data["assetIds"])
+                assign_assets(store, s, data["assetIds"], agent.selected_video_model())
         return jsonify(store.update(pid, change, data.get("revision")))
 
     @app.put("/api/projects/<pid>/shots/<sid>/blocking")
@@ -471,8 +471,9 @@ def create_app(data_dir):
                     p.pop("musicPrompt", None)
             elif mode == "reference":
                 shot = shot_by_id(p, sid)
-                if not shot.get("packReferences") and len(shot.get("assetIds", [])) >= 10:
-                    raise Problem("该镜头已使用 10 张资产图，请先移除一张再添加参考图。")
+                limit = shot_image_limit(shot, agent.selected_video_model())
+                if limit is not None and len(shot.get("assetIds", [])) >= limit:
+                    raise Problem(f"该镜头已使用 {limit} 张资产图，请先移除一张再添加参考图。")
                 shot["reference"] = key
             else:
                 s = shot_by_id(p, sid)
@@ -495,7 +496,7 @@ def create_app(data_dir):
                            d.get("boardBrief"), d.get("audio"), d.get("cast"), d.get("voiceLines"), d.get("edit"),
                            d.get("matchFrames"), d.get("optimization"), d.get("insertion"), d.get("shotNotes"),
                            d.get("sceneGrid") if d.get("kind") == "scene_grid" else d.get("sceneView"),
-                           grid_versions=d.get("gridVersions"))
+                           grid_versions=d.get("gridVersions"), video_model=d.get("videoModel"))
         job = store.job(jid)
         return jsonify(id=jid, kind=job["kind"], shot=job["shot"]), 201
 

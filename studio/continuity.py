@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from . import export
 from .store import Problem, active_take, quick_shot_id, shot_assets, uid
+from .wan_tool import VIDEO_MODELS
 
 
 CELL = (384, 288)
@@ -59,10 +60,11 @@ def version_rows(store, project, sources):
                    prompt=shot["prompt"], promptSource="镜头文字", visual=shot["visual"], camera=shot["camera"], line=shot["line"])
         if take:
             original = take.get("prompt")
-            if not original and take.get("source") == "万相" and re.fullmatch(r"[a-f0-9]{32}", take["id"]):
+            provider = VIDEO_MODELS.get(take.get("videoModel"), {}).get("label", "万相")
+            if not original and take.get("source") in ("万相", provider) and re.fullmatch(r"[a-f0-9]{32}", take["id"]):
                 folder = store.root / "runs" / take["id"]
                 original = archived_input(folder / "submitted-prompt.json").get("prompt") or archived_input(folder / "input.json").get("prompt")
-            if not original and take.get("source") == "万相 · 快速出片":
+            if not original and take.get("source") in ("万相 · 快速出片", provider + " · 快速出片"):
                 if quick_prompts is None:
                     quick_prompts = saved_quick_prompts(store, project)
                 original = quick_prompts.get(take["id"])

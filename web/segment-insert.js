@@ -1,6 +1,7 @@
 import {assetCategories} from "./assets.js";
+import {videoOptions, videoProfile} from "./video-models.js";
 
-export function insertionForm(project, anchor, side, assets, saved, {modal,button,field,esc,url}){
+export function insertionForm(project, anchor, side, assets, saved, {modal,button,field,esc,url,cfg}){
   const groups=project.segments;
   const index=groups.findIndex(group=>group.shotIds.includes(anchor));
   if(index<0&&(anchor!==null||groups.length))throw Error("原片段已变更，请重新选择插入位置。");
@@ -26,10 +27,12 @@ export function insertionForm(project, anchor, side, assets, saved, {modal,butto
   modal("追加片段",`<form id="segment-insertion" data-project="${esc(project.id)}" data-revision="${project.revision}">
     <p class="insert-position">${position}</p><div class="insert-neighbors hint">${edges}</div>
     ${field("新片段剧情",`<textarea name="notes" rows="3" maxlength="4000" placeholder="想补充什么动作、转场或对白？留空时由 AI 根据上下文构思。">${esc(saved?.notes||"")}</textarea>`)}
-    ${field("片段时长（秒）",`<input name="duration" type="number" min="2" max="30" step="1" required value="${esc(saved?.duration??6)}">`)}
+    ${field("规划使用的视频模型",`<select name="videoModel">${videoOptions(cfg,saved?.videoModel,esc)}</select>`)}
+    ${field("片段时长（秒）",`<input name="duration" type="number" min="2" max="${videoProfile(cfg,saved?.videoModel).maxDuration}" step="1" required value="${esc(saved?.duration??6)}">`)}
     ${picker}<p class="hint">DeepSeek 会结合全部选图和相邻片段编写剧情、规划分镜。预览时可查看每镜使用的素材和万相提示词。</p></form>`,
     button("close","取消","light")+button("plan-insertion","生成分镜与提示词","accent","spark",'form="segment-insertion"'));
   const form=document.querySelector("#segment-insertion");
+  form.elements.videoModel.addEventListener("change",()=>{form.elements.duration.max=videoProfile(cfg,form.elements.videoModel.value).maxDuration;});
   form.addEventListener("submit",e=>{
     e.preventDefault();
     form.closest("dialog").querySelector('[data-do="plan-insertion"]').click();
@@ -52,7 +55,7 @@ export function insertionForm(project, anchor, side, assets, saved, {modal,butto
     const term=e.target.value.trim().toLowerCase();
     form.querySelectorAll(".picker-card").forEach(card=>{card.hidden=!card.textContent.toLowerCase().includes(term);});
   });
-  form.readInsertion=()=>({anchor,side,notes:form.elements.notes.value,duration:Number(form.elements.duration.value),assetIds:[...selected]});
+  form.readInsertion=()=>({anchor,side,notes:form.elements.notes.value,duration:Number(form.elements.duration.value),assetIds:[...selected],videoModel:form.elements.videoModel.value});
 }
 
 export function previewInsertion(job, draft, {modal,button,esc}){

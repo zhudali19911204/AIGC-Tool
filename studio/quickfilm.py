@@ -31,6 +31,8 @@ def settings(data):
                 assetIds=ids, captions=captions)
     if data.get("cast"):
         spec["cast"] = data["cast"]
+    if "videoModel" in data:
+        spec["videoModel"] = pick(data["videoModel"], tuple(wan_tool.VIDEO_MODELS))
     return spec
 
 
@@ -58,7 +60,7 @@ def inputs(con, spec):
     if separate and not slots:
         raise Problem("五个画外音已占满每段的音色参考位，请减少画外音或将部分角色设为万相自动。")
     voice_parts = (len(separate) + slots - 1) // slots if separate else 1
-    durations = segments.budgets(spec["target"], len(rows), voice_parts)
+    durations = segments.budgets(spec["target"], len(rows), voice_parts, model=wan_tool.model_id(spec))
     name = spec["name"] or (spec["brief"][:24] if spec["brief"] else assets[0]["name"][:36] + " · 短片")
     meta = {**spec, "name": name, "kind": "quick", "continuity": True, "assets": assets, "segmentDurations": durations,
             "has_reference": True, "promptCharacters": prompt_characters(rows),
@@ -83,7 +85,7 @@ COMMANDS
 收到带 part 和 plannedShots 的资料时，逐镜观察前段视频的开头、中段和收尾，结合对应的已用提示词更新 plannedShots 中各镜的提示词。
 依 plannedShots 的 ID 和顺序写 part-NN/directions.json，格式为 {"contextId":"本轮资料中的 contextId","prompts":[{"id":"镜头ID","prompt":"完整提示词"}]}。
 沿用分镜时长、人物、场景、道具和台词，只执行这一段相应的命令。
-最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。""" + CHARACTER_DIRECTIONS + "\n" + segments.PLAN
+最后一段会自动剪辑、拼接并导出 MP4 和 SRT。任务目录的 result.json 返回 {"completed":true} 即表示完成，工作台会把文件移入导出目录。此时告知用户可在「任务与导出」播放成片并结束本轮。""" + CHARACTER_DIRECTIONS
 
 
 def storyboard(meta, raw, run_id):
@@ -93,8 +95,9 @@ def storyboard(meta, raw, run_id):
     shots = raw.get("shots")
     if not script or not isinstance(shots, list) or not 1 <= len(shots) <= 300 or not all(isinstance(s, dict) for s in shots):
         raise Problem("请提供完整剧本和按片段顺序排列的分镜。")
+    profile = wan_tool.model_spec(meta)
     if "segmentDurations" in meta:
-        timings = [seconds(s.get("duration"), 1) for s in shots]
+        timings = [seconds(s.get("duration"), 1, profile["maxDuration"]) for s in shots]
     else:
         timings = [d for segment in meta["segments"] for d in segment]
         if len(timings) != len(shots):
@@ -104,7 +107,7 @@ def storyboard(meta, raw, run_id):
     included = set()
     for i, (src, duration) in enumerate(zip(shots, timings), 1):
         images = src.get("images")
-        asset_ids = shot_image_ids(meta["assets"], images, i)
+        asset_ids = shot_image_ids(meta["assets"], images, i, limit=profile["maxImages"])
         shot = new_shot({**src, "duration": duration})
         if not shot["prompt"]:
             raise Problem(f"镜头 {i} 缺少视频提示词。")
@@ -116,8 +119,8 @@ def storyboard(meta, raw, run_id):
         included.update(images)
         project["shots"].append(shot)
     if "segmentDurations" in meta:
-        segments.assign(project["shots"], shots, meta["segmentDurations"])
-        segments.check_images(project["shots"])
+        segments.assign(project["shots"], shots, meta["segmentDurations"], wan_tool.model_id(meta))
+        segments.check_images(project["shots"], wan_tool.model_id(meta))
     missing = [str(a["number"]) for a in meta["assets"] if a["number"] not in included]
     if missing:
         raise Problem("以下所选素材尚未编入分镜：图" + "、图".join(missing))
@@ -147,9 +150,10 @@ def requests_for(meta, project):
                 lines.append("此镜台词或旁白：" + shot["line"])
             start = end
         prompt = "\n".join(filter(None, lines))
-        if len(prompt) > 20000:
-            raise Problem("单段合并提示词超过 20000 字，请缩短分镜提示词。")
-        req = dict(prompt=prompt, refs=refs, duration=start, quality=meta["quality"], ratio=meta["ratio"])
+        limit = wan_tool.model_spec(meta)["maxPrompt"]
+        if len(prompt) > limit:
+            raise Problem(f"单段合并提示词超过 {limit} 字，请缩短分镜提示词。")
+        req = dict(videoModel=wan_tool.model_id(meta), prompt=prompt, refs=refs, duration=start, quality=meta["quality"], ratio=meta["ratio"])
         cast = wan_cast.for_images(meta.get("voiceCast", []), {aid: n for n, aid in enumerate(used, 1)})
         if cast:
             req["voiceCast"] = cast
@@ -185,14 +189,15 @@ def progress(folder, message, part=None):
 def status_message(folder, progress):
     message = str(progress.get("message", "正在制作完整视频"))[:300]
     part = progress.get("part")
-    if type(part) is int and message.startswith("万相视频 · "):
+    if type(part) is int and "视频 · " in message:
         try:
             status = read(folder / f"part-{part:02}/progress.json").get("status")
         except FileNotFoundError:
             return message
-        stage = {"PENDING": "百炼正在排队", "RUNNING": "万相正在生成", "SUCCEEDED": "正在下载视频"}.get(status)
+        prefix = message.split(" · ", 1)[0]
+        stage = {"PENDING": "百炼正在排队", "RUNNING": prefix.removesuffix("视频") + "正在生成", "SUCCEEDED": "正在下载视频"}.get(status)
         if stage:
-            return message.replace("万相视频", stage, 1)
+            return message.replace(prefix, stage, 1)
     return message
 
 
@@ -248,7 +253,7 @@ def completed_shots(folder, meta, project):
         part = folder / f"part-{number:02}"
         task = read(part / "result.json")["task_id"]
         req = part / "input.json"
-        spec = read(req) if req.is_file() else {}
+        spec = read(req) if req.is_file() else {"videoModel": wan_tool.model_id(meta)}
         used = spec.get("shotPrompts", [])
         start = 0
         for i, duration in enumerate(durations):
@@ -257,7 +262,8 @@ def completed_shots(folder, meta, project):
             key = "media/" + shot["id"] + ".mp4"
             if used:
                 shot["prompt"] = used[i]
-            shot["takes"] = [dict(id=shot["id"], file=key, source="万相 · 快速出片", task=task, prompt=shot["prompt"])]
+            shot["takes"] = [dict(id=shot["id"], file=key, source=wan_tool.model_spec(spec)["label"] + " · 快速出片",
+                                  videoModel=wan_tool.model_id(spec), task=task, prompt=shot["prompt"])]
             if "segmentDurations" in meta:
                 part_id = uuid.uuid5(uuid.NAMESPACE_URL, f"yingge/{folder.name}/segment/{number}").hex
                 shot["takes"][0]["segmentFile"] = f"media/{part_id}.mp4"
@@ -322,7 +328,7 @@ def process_part(folder, number):
                 shutil.copyfile(folder / name, part / name)
         if not request_file.is_file():
             wan_tool.atomic_json(request_file, req)
-        progress(folder, f"万相视频 · 第 {number} / {count} 段", number)
+        progress(folder, f"{wan_tool.model_spec(req)['label']}视频 · 第 {number} / {count} 段", number)
         wan_tool.run(part)
     elif not (part / "video.mp4").is_file():
         progress(folder, f"正在取回已生成的第 {number} / {count} 段", number)

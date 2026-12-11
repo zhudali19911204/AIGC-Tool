@@ -50,7 +50,7 @@ def main():
                 middle["assetIds"].append(aid)
         store.update(pid, lambda p:p.update(shots=[before, middle, inside, after], quality="480P",
                                            script="门内招手，门外回应，两人一同进门。"))
-        app.view_functions["settings"] = lambda: {"hasKey":True, "qwen":True}
+        app.view_functions["settings"] = lambda: {**agent.providers(), "hasKey":True, "qwen":True}
         server = make_server("127.0.0.1", 0, app, threaded=True, request_handler=Quiet)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         win = webview.create_window("衔接画面验证", f"http://127.0.0.1:{server.server_port}", hidden=True)
@@ -299,6 +299,8 @@ def main():
             assert js("document.querySelector('[data-do=generate-shot]').getBoundingClientRect().bottom <= document.querySelector('[data-do=generate]').getBoundingClientRect().top")
             click('[data-do=generate-shot]')
             wait("document.querySelector('dialog[open] [data-do=launch]')?.dataset.kind==='video'")
+            assert js("document.querySelector('#generation-model').value")=="wan3.0-video"
+            js("const s=document.querySelector('#generation-model');s.value='happywan';s.dispatchEvent(new Event('change'))")
             assert "加速回填为 1 秒" in js("document.querySelector('dialog .modal-copy').textContent")
             assert js("document.querySelector('dialog [name=checkCamera]')===null")
             assert js("document.querySelectorAll('#shot-frame-options input:checked').length")==0
@@ -314,6 +316,7 @@ def main():
             wait("!!document.querySelector('dialog[open] .modal-error')?.textContent")
             assert not js("document.querySelector('#shot-frame-options [data-side=next]').checked")
             assert js("document.querySelector('#shot-notes').value")=="保持低机位，动作放轻。"
+            assert js("document.querySelector('#generation-model').value")=="happywan"
             assert js("document.querySelector('dialog [name=checkCamera]')===null")
             click('#shot-frame-options [data-side=next]')
             click('dialog [data-do=launch]')
@@ -322,6 +325,7 @@ def main():
             assert len(jobs)==1 and jobs[0]["shot"]==middle["id"]
             folder=store.root/"runs"/jobs[0]["id"]
             spec=json.loads((folder/"input.json").read_text("utf8"))
+            assert spec["videoModel"]=="happywan" and agent.providers()["videoModel"]=="wan3.0-video"
             assert set(spec["frameNeighbors"])=={"next"} and spec["frameNeighbors"]["next"]["take"]==later["id"]
             assert spec["shotNotes"]=="保持低机位，动作放轻。" and spec["timelineDuration"]==1
             assert len(spec["blockingGuides"])==1
@@ -587,7 +591,7 @@ def main():
                 assert store.read(pid)["shots"][3]["id"]==middle["id"]
                 click('[data-do=generate]')
                 wait("document.querySelectorAll('dialog[open] .prompt-refs img').length===12")
-                assert "仅发起一次万相生成" in js("document.querySelector('dialog .modal-copy').textContent")
+                assert "整段提交一次" in js("document.querySelector('dialog .modal-copy').textContent")
                 assert js("document.querySelector('dialog [name=checkCamera]')===null")
                 click('dialog [data-do=launch]')
                 wait("!document.querySelector('#chat-view').hidden")
@@ -597,6 +601,18 @@ def main():
                 assert "checkCamera" not in data and len(data["refs"])==12
                 check_single_shot()
                 check_scene_grid()
+                click('[data-do=settings]')
+                wait("document.querySelector('#providers-form [name=videoModel]')?.options.length===2")
+                js("document.querySelector('#providers-form [name=videoModel]').value='happywan'")
+                click('[data-do=save-key]')
+                wait("document.querySelector('#toast').textContent.includes('套餐与模型配置已保存')")
+                assert agent.providers()["videoModel"]=="happywan"
+                click('#nav [data-page=quick]')
+                wait("document.querySelector('#quick-form [name=videoModel]')?.selectedOptions[0]?.textContent.includes('HappyWan')")
+                js("const t=document.querySelector('#quick-form [name=target]');t.value='40';t.dispatchEvent(new Event('input',{bubbles:true}))")
+                wait("document.querySelector('#quick-estimate').textContent.includes('1 次 HappyWan')")
+                js("const s=document.querySelector('#quick-form [name=videoModel]');s.value='wan3.0-video';s.dispatchEvent(new Event('input',{bubbles:true}))")
+                wait("document.querySelector('#quick-estimate').textContent.includes('2 次 Wan 3.0')")
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
