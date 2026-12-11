@@ -31,6 +31,7 @@ const shot=()=>S.p?.shots.find(s=>s.id===S.sid);
 const hasEdits=()=>Object.keys(dirty).length>0||Object.keys(formatEdits).length>0;
 const segmentFor=sid=>S.p?.segments?.find(group=>group.shotIds.includes(sid));
 const segmentShots=group=>S.p.shots.filter(s=>group.shotIds.includes(s.id));
+const segmentVersion=(group,sid,takeId)=>S.p.segmentVersions?.[group.number]?.find(cuts=>cuts[sid]===takeId);
 const shotSpecs=s=>{const group=segmentFor(s.id);return group?`片段 ${group.number} · ${group.shotIds.length} 个分镜 · ${group.duration} 秒 · ${S.p.quality}`:"";};
 const chosen=s=>s?.takes.find(v=>v.id===s.selected);
 const previewImage=s=>s?.reference||S.p?.shotAssets?.[s?.assetIds?.[0]]?.file;
@@ -455,6 +456,15 @@ function segmentButtons(s){
     id+(versionAt(begin-1)?"":' disabled title="请先为上一片段的末镜选用视频"')):"";
   return button("generate","生成片段 "+group.number,"accent","spark",id)+match;
 }
+function segmentVersionButton(takeId,cuts,shots){
+  if(!cuts)return "";
+  const count=Object.keys(cuts).length,full=count===shots.length;
+  const inUse=shots.every(s=>!cuts[s.id]||cuts[s.id]===s.selected);
+  let label=inUse?"整段使用中":"整段使用";
+  if(!full)label=`${inUse?"已用":"应用到"} ${count}/${shots.length} 镜`;
+  const title=full?`同一次生成的 ${count} 个分镜`:`当前片段共 ${shots.length} 个分镜，其中 ${count} 个有这次生成的版本`;
+  return `<button type="button" class="text-btn segment-version" data-do="segment-version" data-id="${esc(takeId)}" data-revision="${S.p.revision}" title="${title}" ${inUse?"disabled":""}>${label}</button>`;
+}
 function inspector(){
   const s=shot(),idx=S.p.shots.findIndex(s=>s.id===S.sid);
   $("#inspector-no").textContent=s?"SHOT "+pad(idx+1):"";
@@ -474,13 +484,16 @@ function inspector(){
   }else if(S.tab==="advanced"){
     fields=staging.panel(S.p,s,segmentFor(s.id))+continuityPanel(earlierShots(s));
   }else{
+    const group=segmentFor(s.id),shots=segmentShots(group);
     const versions=s.takes.map((v,i)=>{
-      const select=v.id===s.selected?'<span class="tag">使用中</span>':`<button class="text-btn" data-do="take" data-id="${v.id}">使用</button>`;
+      const selected=v.id===s.selected,cuts=segmentVersion(group,s.id,v.id);
+      const select=selected?"":`<button type="button" class="text-btn" data-do="take" data-id="${esc(v.id)}">本镜使用</button>`;
       const voices=(v.voiceCast||[]).map(r=>esc(r.speaker)+" · "+esc(r.name)).join("，");
       const frames=Object.entries(v.frameMatch||{}).map(([side,src])=>(side==="previous"?"接自":"接至")+"「"+esc(src.title)+"」V"+esc(src.version)).join(" · ");
       const refs=(v.referenceLabels||[]).map(esc).join("、");
       const whole=v.segmentFile?button("watch-segment","播放整段","text-btn","play",`data-file="${esc(v.segmentFile)}"`):"";
-      return `<div class="take-row ${v.id===s.selected?"selected":""}">${icon("film")}<span>版本 ${i+1} · ${esc(v.source)}${voices?`<small class="secondary">${voices}</small>`:""}${frames?`<small class="secondary">${frames}</small>`:""}${refs?`<small class="secondary">参考图 · ${refs}</small>`:""}</span>${select}${whole}${saveVideo(v.file,"text-btn")}</div>`;
+      return `<div class="take-row ${selected?"selected":""}">${icon("film")}<div class="take-info">版本 ${i+1} · ${esc(v.source)}${voices?`<small class="secondary">${voices}</small>`:""}${frames?`<small class="secondary">${frames}</small>`:""}${refs?`<small class="secondary">参考图 · ${refs}</small>`:""}</div>
+        ${selected?'<span class="tag">本镜使用中</span>':""}<div class="take-actions">${segmentVersionButton(v.id,cuts,shots)}${select}${whole}${saveVideo(v.file,"text-btn")}</div></div>`;
     }).join("");
     fields=button("upload-video","导入本地 MP4","light wide","plus")+'<div class="versions">'+(versions||'<div class="empty">此镜头还没有视频版本。</div>')+"</div>";
   }
@@ -1293,6 +1306,23 @@ function refreshBoard(p){
   header();
   if(S.page==="board"){stage();timeline();inspector();updatePreviewProgress();}
 }
+async function applySegmentVersion(el){
+  if(!el.isConnected||S.page!=="board")return;
+  const active=projectLoad,path=root(),sid=S.sid,takeId=el.dataset.id,revision=Number(el.dataset.revision);
+  const group=segmentFor(sid),cuts=segmentVersion(group,sid,takeId);
+  const stale="片段版本已刷新，请重新选择。";
+  if(revision!==S.p.revision||!cuts){inspector();toast(stale);return;}
+  const count=Object.keys(cuts).length,total=group.shotIds.length;
+  let message=`片段 ${group.number} 的 ${count===total?count:count+"/"+total} 个分镜已使用该版本`;
+  let p;
+  try{
+    p=await api(path+"/shots/"+sid+"/segment-version","PUT",{takeId,revision});
+  }catch(err){
+    if(err.status!==409)throw err;
+    p=await api(path);message=stale;
+  }
+  if(active===projectLoad&&p.revision>=S.p.revision){refreshBoard(p);toast(message);}
+}
 async function openExport(direct=false,draft={},focusScore=false){
   const pid=S.p.id, current=await api(root());
   if(S.p?.id!==pid)return;
@@ -1578,6 +1608,7 @@ async function perform(a,el){
       if(form.isConnected&&S.p?.id===project){close();await openChat(j.id,"speech");await poll();}
       break}
     case "voice":upload("narration");break;
+    case "segment-version":return applySegmentVersion(el);
     case "take":case "clear-ref":{
       const active=projectLoad,p=await api(root()+"/shots/"+S.sid,"PATCH",a==="take"?{selected:el.dataset.id}:{clearReference:true});
       if(active===projectLoad&&p.revision>=S.p.revision){S.p=p;render();}break}

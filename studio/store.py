@@ -257,7 +257,7 @@ class Store:
 
     @staticmethod
     def with_shot_assets(con, project):
-        from .segments import layout
+        from .segments import layout, shared_versions
         from . import staging
         ids = {aid for shot in project["shots"] for aid in shot.setdefault("assetIds", [])}
         ids.update(project.setdefault("briefAssetIds", []))
@@ -268,13 +268,18 @@ class Store:
                                (json.dumps(sorted(ids)),))
             project["shotAssets"] = {a["id"]: a for a in staging.with_views(con, [dict(r) for r in rows])}
         project["segments"] = layout(project)
+        by_id = {shot["id"]: shot for shot in project["shots"]}
+        project["segmentVersions"] = {
+            str(group["number"]): shared_versions(by_id[sid] for sid in group["shotIds"])
+            for group in project["segments"]
+        }
         staging.populate(project)
         return project
 
     def put(self, con, project):
         project["revision"] += 1
         project["updated"] = now()
-        body = {k: v for k, v in project.items() if k not in ("shotAssets", "segments", "stageState")}
+        body = {k: v for k, v in project.items() if k not in ("shotAssets", "segments", "segmentVersions", "stageState")}
         con.execute("INSERT OR REPLACE INTO projects VALUES(?,?,?)",
                     (project["id"], json.dumps(body, ensure_ascii=False), project["updated"]))
         return self.with_shot_assets(con, project)

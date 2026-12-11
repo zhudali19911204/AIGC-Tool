@@ -145,6 +145,50 @@ def main():
             })()""")
             assert all(layout.values()), layout
 
+        def check_segment_versions():
+            shots = [new_shot({"title":f"分镜 {i+1}", "duration":2}) for i in range(5)]
+            clip = store.asset(take["file"]).read_bytes()
+            for i, shot in enumerate(shots):
+                versions = []
+                for job, model in (("wan", "万相"), ("happy", "HappyWan"), ("partial", "万相")):
+                    if job == "partial" and i in (2, 3):
+                        continue
+                    tid = uid()
+                    file = f"media/{tid}.mp4"
+                    store.asset(file).write_bytes(clip)
+                    versions.append(dict(id=tid, source=f"{model} · 片段 1", file=file, segmentJob=job))
+                shot.update(segment=1, takes=versions, selected=versions[0]["id"])
+            shots[-1]["selected"] = shots[-1]["takes"][1]["id"]
+            store.update(pid, lambda p:p.update(shots=shots))
+            click(f'#projects [data-do=project][data-id="{pid}"]')
+            click(f'.shot-card[data-id="{shots[-1]["id"]}"]')
+            click('[data-do=tab][data-tab=takes]')
+            full = '.take-row.selected [data-do=segment-version]'
+            wait(f"document.querySelector('{full}')?.textContent==='整段使用'")
+            click(full)
+            wait(f"document.querySelector('{full}')?.textContent==='整段使用中'")
+            selected = [s["takes"][1]["id"] for s in shots]
+            assert [s["selected"] for s in store.read(pid)["shots"]] == selected
+
+            click(f'.shot-card[data-id="{shots[0]["id"]}"]')
+            wait(f"document.querySelector('#screen-video')?.src.endsWith('{shots[0]['takes'][1]['file']}')")
+            click('[data-do=assemble]')
+            wait("document.querySelectorAll('dialog[open] [data-shot-version]').length===5")
+            assert js("Array.from(document.querySelectorAll('[data-shot-version]'),s=>s.value)") == selected
+            click('dialog [data-do=close]')
+
+            partial = f'[data-do=segment-version][data-id="{shots[0]["takes"][2]["id"]}"]'
+            wait(f"document.querySelector('{partial}')?.textContent==='应用到 3/5 镜'")
+            click(partial)
+            wait(f"document.querySelector('{partial}')?.textContent==='已用 3/5 镜'")
+            for i in (0, 1, 4):
+                selected[i] = shots[i]["takes"][2]["id"]
+            assert [s["selected"] for s in store.read(pid)["shots"]] == selected
+            selected[0] = shots[0]["takes"][0]["id"]
+            click(f'[data-do=take][data-id="{selected[0]}"]')
+            wait(f"document.querySelector('#screen-video')?.src.endsWith('{shots[0]['takes'][0]['file']}')")
+            assert [s["selected"] for s in store.read(pid)["shots"]] == selected
+
         def check_optimization():
             def set_versions(p):
                 p["shots"][1].update(takes=[take,later], selected=later["id"], visual="原画面",
@@ -613,6 +657,7 @@ def main():
                 wait("document.querySelector('#quick-estimate').textContent.includes('1 次 HappyWan')")
                 js("const s=document.querySelector('#quick-form [name=videoModel]');s.value='wan3.0-video';s.dispatchEvent(new Event('input',{bubbles:true}))")
                 wait("document.querySelector('#quick-estimate').textContent.includes('2 次 Wan 3.0')")
+                check_segment_versions()
             except Exception:
                 failures.append(traceback.format_exc())
             finally:
@@ -627,7 +672,7 @@ def main():
             agent.shutdown()
         if failures:
             raise AssertionError(failures[0])
-        print("PASS: preview playback controls, segment and shot generation, advanced blocking, scene grid upload, asset selection and AI draft review, retakes, editing and insertion")
+        print("PASS: preview playback controls, segment and shot generation, advanced blocking, scene grid upload, asset selection and AI draft review, retakes, editing, insertion and segment version selection")
 
 
 if __name__ == "__main__":

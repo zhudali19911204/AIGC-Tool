@@ -254,6 +254,13 @@ dialog:has(#cut-editor){width:min(720px,94vw)}.cut-toolbar,.cut-add,.cut-control
 .match-frames figcaption{margin-top:6px}.match-frames small{display:block;color:var(--muted);overflow-wrap:anywhere}
 #dialog .prompt-refs figure{flex-basis:96px}
 #dialog .prompt-refs figcaption{white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+.take-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:5px 8px;padding:9px}
+.take-info{min-width:0;overflow-wrap:anywhere}
+.take-info small{display:block}
+.take-actions{grid-column:2/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.take-actions .text-btn{margin:0}
+.take-actions .segment-version{padding:4px 8px;border-radius:4px;background:#3d2f25;font-weight:600}
+.segment-version:disabled{color:var(--muted);background:var(--panel);opacity:1}
 .optimization-versions{margin:12px 0;padding:0;border:0}.optimization-versions legend{padding:0;margin-bottom:7px;font-size:12px;color:var(--muted)}
 .optimization-versions>div{display:flex;flex-wrap:wrap;gap:6px;max-height:140px;overflow:auto}
 .segment-group{flex:none;padding:0 12px 0 0;border-right:1px solid var(--line)}

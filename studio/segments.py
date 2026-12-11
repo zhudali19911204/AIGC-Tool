@@ -79,6 +79,20 @@ def check_images(shots, model=DEFAULT_VIDEO_MODEL):
             raise Problem(f"片段 {shot['segment']} 合计引用超过{limit}张资产图，请在片段间重新分配出场。")
 
 
+def shared_versions(shots):
+    """Map each shared generation to its own cut in each shot of the current segment."""
+    generations = {}
+    for shot in shots:
+        for take in shot["takes"]:
+            # Segment jobs have a local ID. Quick films share one provider task per part.
+            for field in ("segmentJob", "task", "segmentFile"):
+                if take.get(field):
+                    cuts = generations.setdefault((field, take[field]), {})
+                    cuts[shot["id"]] = take["id"]
+                    break
+    return [cuts for cuts in generations.values() if len(cuts) > 1]
+
+
 def layout(project):
     groups, files = [], set()
     previous, previous_model, was_packed = None, None, False

@@ -32,6 +32,62 @@ class SegmentTests(unittest.TestCase):
         with patch.object(self.agent, "require_ready"), patch.object(self.agent, "launch"):
             return self.client.post(self.api+"/jobs", json=payload, headers=self.headers)
 
+    def select_version(self, shot, take_id, revision):
+        return self.client.put(f"{self.api}/shots/{shot['id']}/segment-version",
+                               json={"takeId": take_id, "revision": revision}, headers=self.headers)
+
+    def test_select_shared_generation_by_id_across_only_current_matching_shots(self):
+        def cut(tid, job):
+            return dict(id=tid, source="万相 · 片段 1", file=f"media/{tid}.mp4", segmentJob=job)
+
+        local = dict(id="local", source="本地导入", file="media/local.mp4")
+        self.a.update(segment=1, takes=[cut("a1", "first"), cut("a2", "second")], selected="a2")
+        self.b.update(segment=1, takes=[local, cut("b2", "second"), cut("b1", "first")], selected="local")
+        added, moved = new_shot({"duration":2}), new_shot({"duration":2})
+        added.update(segment=1, takes=[local], selected="local")
+        moved.update(segment=2, takes=[cut("d1", "first"), cut("d2", "second")], selected="d1")
+        p = self.store.update(self.pid, lambda p:p.update(shots=[self.a, self.b, added, moved]))
+        self.assertIn({self.a["id"]:"a2", self.b["id"]:"b2"}, p["segmentVersions"]["1"])
+        self.assertEqual(p["segmentVersions"]["2"], [])
+
+        result = self.select_version(self.a, "a2", p["revision"])
+        self.assertEqual(result.status_code, 200, result.json)
+        saved = self.client.get(self.api).json
+        self.assertEqual(saved, result.json)
+        self.assertEqual(saved["shots"], [self.a, {**self.b, "selected":"b2"}, added, moved])
+        self.assertEqual(saved["revision"], p["revision"] + 1)
+        again = self.select_version(self.b, "b2", saved["revision"])
+        self.assertEqual(again.json, saved)
+        self.assertEqual(self.select_version(self.b, "local", saved["revision"]).status_code, 400)
+        self.assertEqual(self.store.read(self.pid), saved)
+
+    def test_legacy_quick_parts_and_original_segment_files_can_be_selected(self):
+        def takes(prefix):
+            return [dict(id=prefix+"1", file="media/1.mp4", source="万相 · 快速出片", task="part-one"),
+                    dict(id=prefix+"2", file="media/2.mp4", source="万相", segmentFile="media/whole.mp4")]
+        self.a.update(takes=takes("a"), selected="a2")
+        self.b.update(takes=takes("b"), selected="b2")
+        self.b["takes"][0]["segmentFile"] = "media/part-one.mp4"
+        p = self.store.update(self.pid, lambda p:p.update(shots=[self.a, self.b]))
+        for choice in ("1", "2"):
+            result = self.select_version(self.a, "a"+choice, p["revision"])
+            self.assertEqual(result.status_code, 200, result.json)
+            p = result.json
+            self.assertEqual([s["selected"] for s in p["shots"]], ["a"+choice, "b"+choice])
+
+    def test_stale_segment_and_ineligible_versions_leave_selections_alone(self):
+        for shot in (self.a, self.b):
+            shot.update(takes=[dict(id=shot["id"], source="HappyWan", segmentJob="old")])
+        old = self.store.update(self.pid, lambda p:p.update(shots=[self.a, self.b]))
+        changed = self.store.update(self.pid, lambda p:p["shots"][1].update(segment=2))
+        for take_id, revision, expected in ((self.a["id"], old["revision"], 409),
+                                            (self.a["id"], changed["revision"], 400),
+                                            (self.b["id"], changed["revision"], 404),
+                                            (self.a["id"], None, 400)):
+            with self.subTest(take_id=take_id, revision=revision):
+                self.assertEqual(self.select_version(self.a, take_id, revision).status_code, expected)
+        self.assertEqual(self.store.read(self.pid), changed)
+
     def test_limit_assets_and_natural_boundaries(self):
         for n in range(2, 601):
             durations = segments.budgets(n)

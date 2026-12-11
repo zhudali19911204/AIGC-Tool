@@ -365,6 +365,29 @@ def create_app(data_dir):
                 assign_assets(store, s, data["assetIds"], agent.selected_video_model())
         return jsonify(store.update(pid, change, data.get("revision")))
 
+    @app.put("/api/projects/<pid>/shots/<sid>/segment-version")
+    def select_segment_version(pid, sid):
+        data = body()
+        if type(data.get("revision")) is not int:
+            raise Problem("请按当前项目版本选择片段版本。")
+        with store.db(write=True) as con:
+            project = store.get(con, pid, data["revision"])
+            anchor = shot_by_id(project, sid)
+            take_id = data.get("takeId")
+            if not any(t["id"] == take_id for t in anchor["takes"]):
+                raise Problem("该分镜中找不到这个视频版本。", 404)
+            group = next(g for g in project["segments"] if sid in g["shotIds"])
+            versions = project["segmentVersions"][str(group["number"])]
+            cuts = next((v for v in versions if v.get(sid) == take_id), None)
+            if not cuts:
+                raise Problem("当前片段没有其他分镜可以使用这次生成的版本。")
+            changes = [s for s in project["shots"] if s["id"] in cuts and s["selected"] != cuts[s["id"]]]
+            if changes:
+                for shot in changes:
+                    shot["selected"] = cuts[shot["id"]]
+                project = store.put(con, project)
+            return jsonify(project)
+
     @app.put("/api/projects/<pid>/shots/<sid>/blocking")
     def save_blocking(pid, sid):
         data = body()
