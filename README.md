@@ -87,7 +87,7 @@ Windows 版使用系统信任的证书验证百炼连接。升级前已在旧终
 
 | 用途 | 模型 | Token Plan 接入地址 |
 |---|---|---|
-| 剧本、分镜和提示词 | deepseek-v4.1-flash，也可选择 1017 快照 | https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 |
+| 剧本、分镜和提示词 | deepseek-v4.1-flash，也可选择 1017、1214 快照 | https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 |
 | 人物、场景与道具资产图 | qwen-image-3.0-pro | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation |
 | 视频、分镜和多镜头片段 | wan3.0-video、happywan | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis |
 | 视频任务查询 | 使用提交后返回的 task_id | https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/tasks/{task_id} |

@@ -47,8 +47,14 @@ class WorkstationTests(unittest.TestCase):
         bad = self.client.post("/api/settings", headers=self.headers, json={"textBase": "https://invalid.example"})
         self.assertEqual(bad.status_code, 400)
         self.assertEqual(self.agent.providers()["textModel"], "deepseek-v4.1-flash-1017")
+        result = self.client.post("/api/settings", headers=self.headers, json={"textModel":"deepseek-v4.1-flash-1214"})
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(result.json["textModel"], "deepseek-v4.1-flash-1214")
+        reopened = create_app(self.root).extensions["studio"][1]
+        self.assertEqual(reopened.providers()["textModel"], "deepseek-v4.1-flash-1214")
 
     def test_storyboard_handoff_and_non_destructive_adoption(self):
+        self.agent.save_providers({"textModel":"deepseek-v4.1-flash-1214"})
         with patch.object(self.agent, "key", return_value="sk-sp-example"), \
              patch.object(self.agent, "cli", return_value=["qwen"]), \
              patch("studio.agent.subprocess.Popen") as launch, \
@@ -69,6 +75,9 @@ class WorkstationTests(unittest.TestCase):
         self.assertTrue((run/".qwen/commands/studio-task.md").is_file())
         provider = json.loads((run/".qwen/settings.json").read_text("utf-8"))
         self.assertEqual(provider["modelProviders"]["openai"][0]["baseUrl"], BASE)
+        self.assertEqual(provider["model"]["name"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(provider["modelProviders"]["openai"][0]["id"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(args[args.index("--model") + 1], "deepseek-v4.1-flash-1214")
         out = {"script": "咖啡店开门。", "shots": [{"title": "开门", "prompt": "固定机位，推门。", "duration":20}]}
         (run/"result.json").write_text(json.dumps(out), "utf-8")
         self.agent.sync(self.store.job(jid))

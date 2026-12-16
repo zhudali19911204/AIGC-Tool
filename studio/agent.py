@@ -27,7 +27,7 @@ from .wan_tool import DEFAULT_VIDEO_MODEL, VIDEO_MODELS, ORIGIN, SUBMIT, atomic_
 
 MODEL = "deepseek-v4.1-flash"
 ENV_KEY = "BAILIAN_TOKEN_PLAN_API_KEY"
-DS_MODELS = (MODEL, "deepseek-v4.1-flash-1017")
+DS_MODELS = (MODEL, "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214")
 BASE = ORIGIN + "/compatible-mode/v1"
 
 
