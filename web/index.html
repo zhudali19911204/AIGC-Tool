@@ -122,9 +122,10 @@
     <section id="chat-view" class="wide-view" hidden>
       <div class="panel chat-panel">
         <header class="chat-head"><div><button class="text-btn" data-do="nav" data-page="jobs"><i data-icon="left"></i>任务与导出</button><h2 id="chat-title">创作对话</h2></div><span class="status-pill" id="chat-state" role="status"></span></header>
+        <div class="chat-approval-bar"><label class="check"><input type="checkbox" id="chat-auto-approve" data-chat-auto-approve>自动审批工具</label><small>应用到全部创作会话。自动执行写文件、命令和生成，可能消耗套餐额度。</small></div>
         <div class="chat-stream" id="chat-stream" role="log" aria-label="对话记录"></div>
         <section id="chat-review" aria-labelledby="chat-review-title" hidden>
-          <header class="chat-review-bar"><h3 id="chat-review-title">交互问答</h3><button type="button" class="button subtle" id="chat-review-size" aria-expanded="false" aria-controls="chat-permissions">放大</button></header>
+          <header class="chat-review-bar"><h3 id="chat-review-title">交互问答</h3><label class="check" title="应用到全部创作会话，自动执行工具和生成，可能消耗套餐额度"><input type="checkbox" id="chat-review-auto-approve" data-chat-auto-approve>自动审批工具</label><button type="button" class="button subtle" id="chat-review-size" aria-expanded="false" aria-controls="chat-permissions">放大</button></header>
           <div id="chat-permissions"></div>
           <p id="chat-review-error" role="alert" hidden></p>
         </section>

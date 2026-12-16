@@ -124,7 +124,7 @@ class Agent:
             self.save_providers({})
 
     def providers(self):
-        return {**read_json(self.config_file), "videoModels": VIDEO_MODELS, "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT,
+        return {"autoApproveTools": False, **read_json(self.config_file), "videoModels": VIDEO_MODELS, "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT,
                 "speechModel": audio_tool.SPEECH_MODEL, "speechVoices": audio_tool.VOICES, "musicModel": audio_tool.MUSIC_MODEL}
 
     def voice_token(self, jid):
@@ -135,11 +135,14 @@ class Agent:
         base = clean_url(values.get("textBase", BASE))
         video = values.get("videoModel", DEFAULT_VIDEO_MODEL)
         submit = clean_url(values.get("videoSubmit", SUBMIT))
+        auto_approve_tools = values.get("autoApproveTools", False)
+        if not isinstance(auto_approve_tools, bool):
+            raise Problem("请选择是否自动审批工具操作。")
         if base != BASE or submit != SUBMIT or clean_url(values.get("imageSubmit", image_tool.ENDPOINT)) != image_tool.ENDPOINT:
             raise Problem("此套餐使用百炼北京地域的 Token Plan 专属端点，请核对地址。")
         if ds not in DS_MODELS or not isinstance(video, str) or video not in VIDEO_MODELS or values.get("imageModel", image_tool.MODEL) != image_tool.MODEL:
             raise Problem("请选择工作台支持的套餐模型。")
-        spec = {"textBase": base, "textModel": ds, "videoModel": video, "videoSubmit": submit,
+        spec = {"textBase": base, "textModel": ds, "videoModel": video, "videoSubmit": submit, "autoApproveTools": auto_approve_tools,
                 "videoQuery": ORIGIN + "/api/v1/tasks/{task_id}",
                 "imageModel": image_tool.MODEL, "imageSubmit": image_tool.ENDPOINT}
         with self.lock:
@@ -159,6 +162,9 @@ class Agent:
             if upload_key is not None:
                 self.volatile_upload_key = self.store_secret(self.upload_secret_file, upload_key)
             atomic_json(self.config_file, spec)
+            for session in self.sessions.values():
+                if session.phase != "offline":
+                    session.set_auto_approve_tools(auto_approve_tools)
 
     def key(self):
         if os.name == "nt" and self.secret_file.exists():
@@ -779,7 +785,8 @@ class Agent:
                     with self.store.db(write=True) as db:
                         db.execute("UPDATE jobs SET chat_owner=NULL WHERE id=? AND chat_owner=?", (jid, child.pid))
                 session = Conversation(folder, child, env[ENV_KEY], prompt, find_previous=not new,
-                                       on_close=release_owner, shot_prompt=visual_job)
+                                       on_close=release_owner, shot_prompt=visual_job,
+                                       auto_approve_tools=self.providers()["autoApproveTools"])
                 self.sessions[jid] = session
                 con.execute("UPDATE jobs SET chat_owner=? WHERE id=?", (child.pid, jid))
                 if job["status"] not in ("ready", "done", "closed") and prompt:
@@ -803,7 +810,8 @@ class Agent:
                 return session.snapshot()
             saved = transcript(self.store.root / "runs" / jid)
             phase = "elsewhere" if process_alive(job["chat_owner"]) else "offline"
-            return dict(messages=saved["messages"], permissions=[], phase=phase, version=0, failure="")
+            return dict(messages=saved["messages"], permissions=[], phase=phase, version=0, failure="",
+                        autoApproveTools=self.providers()["autoApproveTools"])
 
     def active_session(self, jid):
         with self.lock:

@@ -20,6 +20,9 @@ dialog{width:min(510px,calc(100vw - 32px));max-height:85vh;color:var(--ink);back
 .chat-head{padding:15px 22px;border-bottom:1px solid var(--line)}
 .chat-head .text-btn{padding:0;margin-bottom:4px;color:var(--muted)}
 .chat-head .text-btn svg{width:13px;height:13px}
+.chat-approval-bar{flex:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:6px 18px;border-bottom:1px solid var(--line)}
+.chat-approval-bar .check,.chat-review-bar .check{flex:none;margin:0;font-size:13px;white-space:nowrap}
+.chat-approval-bar small{color:var(--muted);font-size:12px}
 .chat-stream{flex:1 1 0;min-height:0;overflow:auto;padding:18px 22px;display:flex;flex-direction:column;align-items:flex-start;gap:12px;scrollbar-gutter:stable}
 .chat-message{max-width:88%;overflow-wrap:anywhere}
 .chat-message>small,.chat-tool small{color:var(--muted);font-size:11px}
@@ -33,6 +36,7 @@ dialog{width:min(510px,calc(100vw - 32px));max-height:85vh;color:var(--ink);back
 .chat-panel>#chat-review{flex:0 1 auto;max-height:56%;border-top:1px solid var(--line)}
 .chat-review-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 18px}
 .chat-review-bar h3{margin:0;font-size:15px}
+.chat-review-bar .check{margin-left:auto}
 .chat-review-bar .button{min-height:30px;padding:4px 12px}
 #chat-permissions{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scroll-padding-bottom:64px;padding:0 12px 8px 18px}
 .chat-request{min-width:0;border:1px solid #79563e;border-radius:8px;background:#292520}

@@ -84,7 +84,7 @@ function fail(err){const msg=err.message||String(err);if($("#dialog").open&&$(".
 const taskChat=createChat(api,esc,fail,id=>{
   forgetJob(id);
   if(S.page==="chat"){S.page="jobs";render();refreshTasks().catch(fail);}
-},header);
+},header,config=>{S.cfg=config;});
 const quick=createQuickFilm({api,esc,url,button,modal,close,fail,cfg:()=>S.cfg,openJob:async job=>{
   await listProjects();
   if(!S.projects.some(p=>p.id===job.project))throw Error("这次制作的项目已删除，可以用原素材重新制作。");
@@ -871,6 +871,9 @@ async function openChat(id,kind,assetName=""){
 function settingsPage(){
   const c=S.cfg;
   $("#settings-view").innerHTML=`<div class="settings-layout"><form id="providers-form" class="panel"><div class="section-head"><h2>百炼 Token Plan</h2><span class="status-pill">${c.hasKey?"密钥已配置":"等待配置"}</span></div>${field("套餐 API Key",`<input type="password" name="key" autocomplete="off" spellcheck="false" placeholder="${c.hasKey?"已配置 · 输入新 Key 可替换":"sk-sp-…"}">`)}<p class="hint">${c.persistentKey?"Key 使用当前 Windows 账户加密存储。":"Key 从环境变量或当前会话读取。"}</p><hr class="divider"><h3>剧本与提示词 · DeepSeek</h3>${field("模型",`<select name="textModel">${options(["deepseek-v4.1-flash","deepseek-v4.1-flash-1017","deepseek-v4.1-flash-1214"],c.textModel)}</select>`)}${field("文本 Base URL",`<input name="textBase" spellcheck="false" required value="${esc(c.textBase)}">`)}<hr class="divider"><h3>资产图 · 千问</h3>${field("模型",`<input readonly value="${esc(c.imageModel)}">`)}${field("图像生成接口",`<input readonly value="${esc(c.imageSubmit)}">`)}<hr class="divider"><h3>视频生成</h3>${field("默认视频模型",`<select name="videoModel">${videoOptions(c,c.videoModel,esc)}</select>`)}${field("视频提交接口",`<input name="videoSubmit" spellcheck="false" required value="${esc(c.videoSubmit)}">`)}${field("任务查询接口",`<input readonly value="${esc(c.videoQuery)}">`)}<div class="form-actions">${button("save-key","保存配置","accent","check")}</div></form><section class="panel settings-side"><div class="section-head"><h2>本机接入状态</h2></div><ul class="facts"><li>套餐密钥<b>${c.hasKey?"已就绪":"尚未配置"}</b></li><li>Qwen Code<b>${c.qwen?"已安装":"需运行 setup.cmd"}</b></li><li>视频导出组件<b>${c.ffmpeg?"可用":"需运行 setup.cmd"}</b></li></ul><p class="hint">在映格内开始创作对话，使用北京地域的套餐额度。实际 Credits 可在百炼订阅页查看。</p><div class="form-actions">${button("check-local","刷新状态","light","check")}</div>${c.hasKey?'<hr class="divider">'+action("ask-clear-key","移除本机密钥"):""}</section></div>`;
+  $("#providers-form .form-actions").insertAdjacentHTML("beforebegin",`<hr class="divider"><h3>创作会话审批</h3>
+    <label class="check"><input type="checkbox" name="autoApproveTools" ${c.autoApproveTools?"checked":""}>自动审批工具操作</label>
+    <p class="hint">应用到全部创作会话，保存后立即生效。开启后，写文件、执行命令和提交生成会自动继续，可能消耗套餐额度。创作选项仍由你回答。</p>`);
   if(c.speechModel){
     $("#providers-form .form-actions").insertAdjacentHTML("beforebegin",`<hr class="divider"><h3>我的音色</h3>
       ${field("北京地域常规百炼 API Key",`<input type="password" name="uploadKey" autocomplete="off" spellcheck="false"
@@ -1625,6 +1628,7 @@ async function perform(a,el){
     case "save-key":{
       const form=$("#providers-form");if(!form.reportValidity())break;
       const values=Object.fromEntries(new FormData(form));
+      values.autoApproveTools=form.elements.autoApproveTools.checked;
       if(!values.key.trim())delete values.key;
       if(!values.musicKey?.trim())delete values.musicKey;
       if(!values.uploadKey?.trim())delete values.uploadKey;

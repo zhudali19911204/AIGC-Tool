@@ -4,10 +4,11 @@ const states = {starting:"正在连接", sending:"正在发送创作资料", res
 const toolStates = {pending:"等待", in_progress:"进行中", completed:"完成", failed:"失败"};
 const choices = {proceed_once:"允许一次", cancel:"拒绝", proceed_always:"总是允许"};
 
-export function createChat(api, esc, report, onRemoved, updateHeader) {
+export function createChat(api, esc, report, onRemoved, updateHeader, onSettings) {
   const input = $("#chat-input"), stream = $("#chat-stream"), permissions = $("#chat-permissions");
   const review = $("#chat-review"), dialog = $("#chat-review-dialog"), sizeButton = $("#chat-review-size");
   const reviewError = $("#chat-review-error");
+  const approvalSwitches = Array.from(document.querySelectorAll("[data-chat-auto-approve]"));
   let job = null, state = null, timer = null, polling = false, posting = false;
   let permissionKey = "", messageKey = "", epoch = 0, changes = 0;
   const drafts = new Map();
@@ -20,6 +21,10 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
     $("#chat-send").disabled = posting || !state || busy || !input.value.trim();
     $("#chat-stop").hidden = !["sending","responding","stopping"].includes(state?.phase);
     $("#chat-stop").disabled = posting || state?.phase === "stopping";
+    for (const control of approvalSwitches) {
+      control.checked = state?.autoApproveTools === true;
+      control.disabled = posting || !state || state.phase === "elsewhere" || job?.status === "closed";
+    }
   }
 
   function resizeReview(large) {
@@ -196,6 +201,29 @@ export function createChat(api, esc, report, onRemoved, updateHeader) {
       if (current === epoch) { posting = false; controls(); }
     }
   }
+
+  for (const control of approvalSwitches) control.addEventListener("change", async () => {
+    if (posting || !job) { controls(); return; }
+    const current = epoch, id = job.id, enabled = control.checked;
+    changes++;
+    posting = true;
+    controls();
+    try {
+      const config = await api("/api/settings", "POST", {autoApproveTools:enabled});
+      onSettings?.(config);
+      if (current !== epoch) return;
+      state = {...state, autoApproveTools:config.autoApproveTools};
+      const data = await readChat(id, current);
+      if (current === epoch) render(data);
+    } catch (error) {
+      if (current === epoch) {
+        if (!review.hidden) showReviewError(error.message || String(error));
+        else report(error);
+      }
+    } finally {
+      if (current === epoch) { posting = false; controls(); }
+    }
+  });
 
   $("#chat-form").addEventListener("submit", event => {
     event.preventDefault();

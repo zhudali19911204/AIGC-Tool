@@ -6,9 +6,12 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from io import StringIO
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import create_app
+from studio.chat import Conversation
 from flask import request
 from werkzeug.serving import WSGIRequestHandler, make_server
 import webview
@@ -36,9 +39,13 @@ def main():
             dict(question="补充要求", options=[])])
         messages = [dict(role="assistant", text="分镜说明和修改记录。"*20) for _ in range(90)]
         pending, decisions = [command], []
+        active = None
 
         def snapshot(jid):
-            return dict(phase="responding", messages=messages, permissions=list(pending))
+            if active:
+                return active.snapshot()
+            return dict(phase="responding", messages=messages, permissions=list(pending),
+                        autoApproveTools=agent.providers()["autoApproveTools"])
 
         def decide(jid):
             data = request.get_json()
@@ -68,6 +75,7 @@ def main():
             js(node+".click()")
 
         def check():
+            nonlocal active
             try:
                 click('#nav [data-page=jobs]')
                 click(f'[data-do=conversation][data-id="{job}"]')
@@ -118,6 +126,35 @@ def main():
                 wait("!large.open && document.querySelector('#chat-review').hidden")
                 assert decisions == [dict(id=3, option="cancel", answers={}),
                                      dict(id=2, option="proceed_once", answers={"0":"版本一","1":"放慢运镜"})]
+                folder = store.root / "runs" / job
+                folder.mkdir(exist_ok=True)
+                proc = Mock(stdin=StringIO())
+                active = Conversation(folder, proc, "", None, False)
+                active.session, active.phase = "fixture", "responding"
+                agent.sessions[job] = active
+                operation = {"method":"session/request_permission","id":4,"params":{
+                    "toolCall":{"title":"写入草案"}, "options":options}}
+                active._receive(operation)
+                wait("""!!pane.querySelector('[data-permission="4"]')""")
+                click('#chat-review-size')
+                click('#chat-review-auto-approve')
+                wait("!large.open && document.querySelector('#chat-auto-approve').checked")
+                assert agent.providers()["autoApproveTools"] and not active.pending
+                assert json.loads(proc.stdin.getvalue())["result"]["outcome"]["optionId"]=="proceed_once"
+                operation["id"] = 5
+                operation["params"]["toolCall"]["_meta"] = {"qwenInteractionKind":"user_question","qwenQuestions":question["questions"]}
+                active._receive(operation)
+                wait("""!!pane.querySelector('[data-permission="5"] fieldset')""")
+                click('#chat-auto-approve')
+                wait("!document.querySelector('#chat-auto-approve').checked && !document.querySelector('#chat-review-auto-approve').checked")
+                assert not agent.providers()["autoApproveTools"] and "5" in active.pending
+                click('[data-do=settings]')
+                wait("!!document.querySelector('#providers-form [name=autoApproveTools]')")
+                assert not js("document.querySelector('[name=autoApproveTools]').checked")
+                click('[name=autoApproveTools]')
+                click('[data-do=save-key]')
+                wait("document.querySelector('#toast').textContent.includes('套餐与模型配置已保存')")
+                assert agent.providers()["autoApproveTools"]
             except Exception:
                 errors.append(traceback.format_exc())
             finally:

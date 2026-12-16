@@ -188,6 +188,64 @@ class WorkstationTests(unittest.TestCase):
         self.assertEqual(saved["messages"][0],{"role":"user","text":"暖色"})
         self.assertTrue(any(m["role"]=="action" for m in saved["messages"]))
 
+    def test_auto_approval_applies_to_pending_tools_and_preserves_questions(self):
+        jid = self.store.add_job(self.project, None, "board", "等待确认")
+        folder = self.root / "runs" / jid
+        folder.mkdir()
+        proc = Mock(stdin=StringIO())
+        chat = Conversation(folder, proc, "", None, False)
+        chat.session, chat.phase = "approval-session", "responding"
+        self.agent.sessions[jid] = chat
+        choices = [{"optionId":"always","kind":"allow_always","name":"总是允许"},
+                   {"optionId":"once","kind":"allow_once","name":"允许一次"}]
+        def request(ident, meta=None, options=choices):
+            return {"method":"session/request_permission","id":ident,"params":{
+                "toolCall":{"title":"写入草案","rawInput":{"file_path":"result.json"},"_meta":meta or {}},
+                "options":options}}
+        chat._receive(request(1))
+        question = {"qwenInteractionKind":"user_question","qwenQuestions":[{"question":"选哪个版本？"}]}
+        chat._receive(request(2, question))
+        self.assertEqual(len(chat.pending), 2)
+        self.assertEqual(proc.stdin.getvalue(), "")
+        self.assertEqual(self.client.post("/api/settings", json={"autoApproveTools":True}).status_code, 403)
+        enabled = self.client.post("/api/settings", headers=self.headers, json={"autoApproveTools":True})
+        self.assertEqual(enabled.status_code, 200, enabled.json)
+        self.assertTrue(enabled.json["autoApproveTools"])
+        self.assertEqual(list(chat.pending), ["2"])
+        self.assertTrue(chat.snapshot()["autoApproveTools"])
+        reopened = create_app(self.root).extensions["studio"][1]
+        self.assertTrue(reopened.providers()["autoApproveTools"])
+        self.assertEqual(json.loads(proc.stdin.getvalue())["result"]["outcome"]["optionId"], "once")
+        chat._receive(request(3))
+        self.assertEqual(list(chat.pending), ["2"])
+        self.assertIn("自动允许", json.loads((folder/"conversation.json").read_text("utf8"))["messages"][-1]["text"])
+        chat._receive(request(4, {"qwenInteractionKind":"user_question"}))
+        chat._receive(request(5, options=choices[:1]))
+        self.assertEqual(list(chat.pending), ["2","4","5"])
+        for value in ("true", 1, None):
+            rejected = self.client.post("/api/settings", headers=self.headers, json={"autoApproveTools":value})
+            self.assertEqual(rejected.status_code, 400)
+        self.assertTrue(self.agent.providers()["autoApproveTools"])
+        self.client.post("/api/settings", headers=self.headers, json={"autoApproveTools":False})
+        chat._receive(request(6))
+        self.assertFalse(chat.snapshot()["autoApproveTools"])
+        self.assertIn("6", chat.pending)
+        self.assertEqual(len(proc.stdin.getvalue().splitlines()), 2)
+        chat.phase = "stopping"
+        chat.set_auto_approve_tools(True)
+        self.assertIn("6", chat.pending)
+        self.assertEqual(len(proc.stdin.getvalue().splitlines()), 2)
+
+    def test_new_chat_inherits_saved_auto_approval(self):
+        self.assertFalse(self.agent.providers()["autoApproveTools"])
+        self.client.post("/api/settings", headers=self.headers, json={"autoApproveTools":True})
+        with patch.object(self.agent, "key", return_value="sk-sp-example"), \
+             patch.object(self.agent, "cli", return_value=["qwen"]), \
+             patch("studio.agent.subprocess.Popen") as launch, patch("studio.agent.Conversation.start"):
+            launch.return_value.pid = os.getpid()
+            jid = self.agent.create(self.project, "board", None)
+            self.assertTrue(self.agent.sessions[jid].auto_approve_tools)
+
     def test_unknown_submission_is_not_replayed(self):
         request, _, _ = self.agent.prepare(self.store.read(self.project), "rough", None)
         with patch("studio.wan_tool.remote", side_effect=TimeoutError) as remote:

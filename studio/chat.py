@@ -40,12 +40,13 @@ def content_text(content):
 
 
 class Conversation:
-    def __init__(self, folder, proc, secret, initial, find_previous, on_close=None, shot_prompt=False):
+    def __init__(self, folder, proc, secret, initial, find_previous, on_close=None, shot_prompt=False, *, auto_approve_tools=False):
         self.folder, self.proc, self.secret = folder, proc, secret
         saved = transcript(folder)
         self.session, self.messages = saved["session"], saved["messages"]
         self.initial, self.find_previous = initial, find_previous
         self.shot_prompt = shot_prompt
+        self.auto_approve_tools = auto_approve_tools
         self.can_send_images = self.sent_visual_context = False
         self.visual_queue = []
         self.draft_to_check = None
@@ -203,6 +204,7 @@ class Conversation:
             self._update(params["update"])
         elif method == "session/request_permission":
             tool = params["toolCall"]
+            meta = tool.get("_meta") or {}
             details = content_text(tool.get("content"))
             raw = tool.get("rawInput")
             if isinstance(raw, dict) and raw:
@@ -210,7 +212,9 @@ class Conversation:
             self.pending[str(ident)] = {
                 "id": ident, "title": self._clean(tool.get("title") or "工具操作"),
                 "text": self._clean(details), "options": params["options"],
-                "questions": (tool.get("_meta") or {}).get("qwenQuestions", [])}
+                "questions": meta.get("qwenQuestions", []),
+                "interactionKind": meta.get("qwenInteractionKind")}
+            self._auto_approve(ident)
             self._changed(True)
         elif method and ident is not None:
             self._write({"id": ident, "error": {"code": -32601, "message": "Method not supported"}})
@@ -458,7 +462,26 @@ class Conversation:
             self._add("user", text)
             self._changed(True)
 
-    def decide(self, ident, option, answers):
+    def set_auto_approve_tools(self, enabled):
+        with self.lock:
+            if self.auto_approve_tools == enabled:
+                return
+            self.auto_approve_tools = enabled
+            for ident in list(self.pending):
+                self._auto_approve(ident)
+            self._changed(True)
+
+    def _auto_approve(self, ident):
+        item = self.pending.get(str(ident))
+        if (not self.auto_approve_tools or self.phase != "responding" or not item
+                or item["questions"] or item.get("interactionKind") == "user_question"):
+            return
+        # Grant each tool once so switching this preference off takes effect immediately.
+        choice = next((o for o in item["options"] if o["kind"] == "allow_once"), None)
+        if choice:
+            self.decide(ident, choice["optionId"], {}, automatic=True)
+
+    def decide(self, ident, option, answers, *, automatic=False):
         with self.lock:
             item = self.pending.get(str(ident))
             choice = next((o for o in item["options"] if o["optionId"] == option), None) if item else None
@@ -473,7 +496,7 @@ class Conversation:
                 result["answers"] = answers
             self._write({"id": item["id"], "result": result})
             self.pending.pop(str(ident))
-            lines = [item["title"] + " · " + choice["name"]]
+            lines = [item["title"] + " · " + ("自动允许" if automatic else choice["name"])]
             if result.get("answers"):
                 for i, question in enumerate(item["questions"]):
                     lines.extend((question.get("question", ""), answers[str(i)]))
@@ -495,7 +518,8 @@ class Conversation:
     def snapshot(self):
         with self.lock:
             return {"messages": copy.deepcopy(self.messages), "permissions": copy.deepcopy(list(self.pending.values())),
-                    "phase": "sending" if self.sending else self.phase, "version": self.version, "failure": self.failure}
+                    "phase": "sending" if self.sending else self.phase, "version": self.version, "failure": self.failure,
+                    "autoApproveTools": self.auto_approve_tools}
 
     def stop(self):
         with self.lock:
